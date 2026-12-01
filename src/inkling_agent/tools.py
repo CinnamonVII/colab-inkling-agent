@@ -16,6 +16,8 @@ import requests
 from bs4 import BeautifulSoup
 from ddgs import DDGS
 
+from .memory import memory_list, memory_read, memory_sync, memory_write
+
 MAX_TOOL_OUTPUT_CHARS = 8000
 TOOL_PYTHON_NS: dict[str, Any] = {"__name__": "__colab_tool__"}
 
@@ -184,6 +186,10 @@ TOOL_DISPATCH = {
     "list_files": tool_list_files,
     "web_search": tool_web_search,
     "fetch_url": tool_fetch_url,
+    "memory_read": memory_read,
+    "memory_write": memory_write,
+    "memory_list": memory_list,
+    "memory_sync": memory_sync,
 }
 
 TOOL_SCHEMAS = [
@@ -287,6 +293,61 @@ TOOL_SCHEMAS = [
                     "max_chars": {"type": "integer", "description": "Maximum characters to return (default 6000)."},
                 },
                 "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_read",
+            "description": "Read a persistent markdown memory note stored in the GitHub repo's `memory/` directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {"type": "string", "description": "Memory topic name without .md (default 'MEMORY')."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_write",
+            "description": "Save or append persistent knowledge to `memory/<topic>.md` and sync/push it back to GitHub.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "content": {"type": "string", "description": "Fact, preference, or note to remember across sessions."},
+                    "topic": {"type": "string", "description": "Topic name without .md (default 'MEMORY')."},
+                    "append": {"type": "boolean", "description": "Append with UTC timestamp (True) or overwrite (False)."},
+                    "sync": {"type": "boolean", "description": "Commit and push to GitHub immediately (default follows config)."},
+                    "commit_message": {"type": "string", "description": "Optional git commit message."},
+                },
+                "required": ["content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_list",
+            "description": "List all persistent memory files saved in the GitHub repository's `memory/` folder.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_sync",
+            "description": "Pull, commit, and push local `memory/` updates to the GitHub repository.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "commit_message": {"type": "string", "description": "Git commit message for memory updates."}
+                },
             },
         },
     },

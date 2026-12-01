@@ -19,6 +19,9 @@ A100_80_BACKEND = "vllm"  # @param ["vllm", "ollama"]
 CONTEXT_LEN_OVERRIDE = 0  # @param {type:"integer"}
 RUN_SMOKE_TEST = True  # @param {type:"boolean"}
 LAUNCH_GRADIO = True  # @param {type:"boolean"}
+AUTO_SYNC_MEMORY = True  # @param {type:"boolean"}
+GITHUB_TOKEN = ""  # @param {type:"string"}
+# @markdown Optional: store a GitHub PAT in Colab Secrets as `GITHUB_TOKEN` (instead of pasting above) so `memory_write` / `memory_sync` pushes `memory/` back to GitHub automatically.
 
 repo_dir = Path("/content/colab-inkling-agent") if Path("/content").exists() else Path.cwd() / "colab-inkling-agent"
 
@@ -26,7 +29,7 @@ if (repo_dir / ".git").exists():
     print(f"Updating existing repo in {repo_dir}...")
     subprocess.run(["git", "-C", str(repo_dir), "fetch", "origin", BRANCH], check=True)
     subprocess.run(["git", "-C", str(repo_dir), "checkout", BRANCH], check=True)
-    subprocess.run(["git", "-C", str(repo_dir), "pull", "--ff-only", "origin", BRANCH], check=True)
+    subprocess.run(["git", "-C", str(repo_dir), "pull", "--rebase", "--autostash", "origin", BRANCH], check=True)
 else:
     print(f"Cloning {REPO_URL} ({BRANCH}) into {repo_dir}...")
     subprocess.run(["git", "clone", "--depth", "1", "--branch", BRANCH, REPO_URL, str(repo_dir)], check=True)
@@ -49,6 +52,10 @@ agent = run_all(
     run_smoke_test=RUN_SMOKE_TEST,
     launch_gradio=LAUNCH_GRADIO,
     share=True,
+    repo_dir=repo_dir,
+    branch=BRANCH,
+    github_token=GITHUB_TOKEN or None,
+    auto_sync_memory=AUTO_SYNC_MEMORY,
 )
 """
 

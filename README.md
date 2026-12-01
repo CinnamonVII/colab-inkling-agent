@@ -17,6 +17,13 @@ One-cell Google Colab Pro launcher that automatically detects your attached GPU,
 - `read_file` / `write_file` / `list_files` — local workspace file tools
 - `web_search` — keyless DuckDuckGo search (`ddgs`)
 - `fetch_url` — webpage text extraction (`requests` + `beautifulsoup4`)
+- `memory_read` / `memory_write` / `memory_list` / `memory_sync` — persistent markdown memory under [`memory/`](memory/MEMORY.md) synced to GitHub
+
+## Persistent Memory Across Colab Sessions
+
+1. `memory/MEMORY.md` (and topic list under `memory/`) is automatically loaded into the agent's system prompt on every turn.
+2. To let Colab push updated memories back to GitHub automatically, add a Colab Secret named **`GITHUB_TOKEN`** (a PAT with `repo` / `contents:write` scope for this repo). Without a token, `memory_write` still persists notes locally for the active runtime.
+3. **Note on repo visibility:** Because this repository is currently public, anything pushed to `memory/` is publicly visible on GitHub. Switch the repo to **Private** (and provide `GITHUB_TOKEN` in Colab Secrets) before storing private notes.
 
 ## One-Cell Usage in Google Colab
 

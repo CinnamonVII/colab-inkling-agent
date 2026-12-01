@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 
 from .agent import ToolAgent
 from .config import DEFAULT_A100_40_MODEL, detect_gpu_and_tier
+from .memory import configure_memory
 from .server import ensure_backend_installed, start_server
 from .ui import launch_ui
 
@@ -16,8 +18,20 @@ def bootstrap_setup(
     a100_80_backend: str = "vllm",
     context_len_override: int = 0,
     run_smoke_test: bool = True,
+    repo_dir: str | Path | None = None,
+    branch: str = "main",
+    github_token: str | None = None,
+    auto_sync_memory: bool = True,
 ) -> ToolAgent:
-    """Detect GPU, install server backend, launch OpenAI API server, and return a ready ToolAgent."""
+    """Configure persistent memory, detect GPU, launch OpenAI API server, and return a ready ToolAgent."""
+    mem_cfg = configure_memory(
+        repo_dir=repo_dir,
+        branch=branch,
+        github_token=github_token,
+        auto_sync=auto_sync_memory,
+    )
+    print(f"Memory Dir   : {mem_cfg.memory_dir} (GitHub push auth: {'ready' if mem_cfg.github_token else 'local-only unless GITHUB_TOKEN set'})")
+
     config = detect_gpu_and_tier(
         tier_override=tier_override,
         a100_40_model=a100_40_model,
@@ -53,6 +67,10 @@ def run_all(
     run_smoke_test: bool = True,
     launch_gradio: bool = True,
     share: bool = True,
+    repo_dir: str | Path | None = None,
+    branch: str = "main",
+    github_token: str | None = None,
+    auto_sync_memory: bool = True,
 ) -> ToolAgent:
     """End-to-end launcher called by the single-cell Colab notebook."""
     agent = bootstrap_setup(
@@ -61,6 +79,10 @@ def run_all(
         a100_80_backend=a100_80_backend,
         context_len_override=context_len_override,
         run_smoke_test=run_smoke_test,
+        repo_dir=repo_dir,
+        branch=branch,
+        github_token=github_token,
+        auto_sync_memory=auto_sync_memory,
     )
     if launch_gradio:
         launch_ui(agent, share=share, debug=False)

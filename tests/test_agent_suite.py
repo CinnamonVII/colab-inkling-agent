@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import subprocess
 import sys
 import tempfile
 import types
@@ -33,6 +34,7 @@ for mod_name in ("openai", "ddgs", "bs4", "gradio"):
 
 from inkling_agent.agent import extract_fallback_tool_calls, stream_agent  # noqa: E402
 from inkling_agent.config import resolve_tier_config  # noqa: E402
+from inkling_agent.memory import MEMORY_CONFIG, configure_memory, load_memory_context  # noqa: E402
 from inkling_agent.server import build_server_command  # noqa: E402
 from inkling_agent.tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call  # noqa: E402
 
@@ -161,6 +163,70 @@ class TestLauncherNotebook(unittest.TestCase):
         code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
         self.assertEqual(len(code_cells), 1)
         ast.parse("".join(code_cells[0]["source"]))
+
+
+class TestGitHubMemory(unittest.TestCase):
+    def setUp(self):
+        self._orig_repo_dir = MEMORY_CONFIG.repo_dir
+        self._orig_branch = MEMORY_CONFIG.branch
+        self._orig_token = MEMORY_CONFIG.github_token
+        self._orig_auto_sync = MEMORY_CONFIG.auto_sync
+
+    def tearDown(self):
+        configure_memory(
+            repo_dir=self._orig_repo_dir,
+            branch=self._orig_branch,
+            github_token=self._orig_token,
+            auto_sync=self._orig_auto_sync,
+        )
+
+    def test_memory_write_read_sync_and_prompt_injection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bare_remote = tmp_path / "remote.git"
+            work_a = tmp_path / "work_a"
+            work_b = tmp_path / "work_b"
+
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare_remote), str(work_a)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_a), "checkout", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_a), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(work_a), "config", "user.email", "test@example.com"], check=True)
+            (work_a / "memory").mkdir()
+            (work_a / "memory" / "MEMORY.md").write_text("# Memory\nInitial fact.\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work_a), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(work_a), "commit", "-m", "init"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work_a), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            # Configure memory against clone A and save a note with auto-sync to bare remote
+            configure_memory(repo_dir=work_a, branch="main", github_token=None, auto_sync=True)
+            write_res = execute_tool_call(
+                "memory_write",
+                json.dumps({"content": "User prefers pytest over unittest.", "topic": "MEMORY", "append": True}),
+            )
+            self.assertIn("OK: Saved memory to memory/MEMORY.md", write_res)
+            self.assertIn("Committed and pushed", write_res)
+
+            # Topic sanitization blocks traversal and stays inside memory/
+            sec_res = execute_tool_call(
+                "memory_write",
+                json.dumps({"content": "Safe note", "topic": "../../secrets", "append": False, "sync": False}),
+            )
+            self.assertIn("memory/secrets.md", sec_res)
+            self.assertTrue((work_a / "memory" / "secrets.md").exists())
+
+            # Clone B should receive pushed memory from remote and inject it into system prompt
+            subprocess.run(["git", "clone", "--branch", "main", str(bare_remote), str(work_b)], check=True, capture_output=True)
+            configure_memory(repo_dir=work_b, branch="main", github_token=None, auto_sync=False)
+            mem_ctx = load_memory_context()
+            self.assertIn("User prefers pytest over unittest.", mem_ctx)
+
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.return_value = iter([_make_chunk(content="Noted!")])
+            _ = list(stream_agent(mock_client, "inkling-2", "Hi", tools_enabled=False))
+            sent_messages = mock_client.chat.completions.create.call_args.kwargs["messages"]
+            self.assertEqual(sent_messages[0]["role"], "system")
+            self.assertIn("User prefers pytest over unittest.", sent_messages[0]["content"])
 
 
 if __name__ == "__main__":

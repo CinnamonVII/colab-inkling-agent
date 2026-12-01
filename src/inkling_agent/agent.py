@@ -9,15 +9,18 @@ from typing import Any, Iterator
 
 from openai import OpenAI
 
+from .memory import load_memory_context
 from .tools import TOOL_SCHEMAS, execute_tool_call
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an autonomous coding, research, and reasoning assistant running inside Google Colab.\n"
-    "You have access to tools (run_python, run_bash, read_file, write_file, list_files, web_search, fetch_url).\n"
+    "You have access to Colab/web tools (run_python, run_bash, read_file, write_file, list_files, web_search, fetch_url) "
+    "and persistent GitHub memory tools (memory_read, memory_write, memory_list, memory_sync).\n"
     "Rules:\n"
     "1. Whenever a task needs live facts, file inspection, code execution, or math verification, invoke the tool directly "
     "instead of narrating that you are about to call it or guessing results.\n"
-    "2. Base every claim about files, command outputs, or search results on actual tool responses."
+    "2. Base every claim about files, command outputs, or search results on actual tool responses.\n"
+    "3. When the user asks you to remember something or establishes durable preferences/decisions, save it with memory_write."
 )
 
 _RAW_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -98,9 +101,16 @@ def stream_agent(
     top_p: float = 1.0,
     show_thinking: bool = True,
     max_tool_steps: int = 6,
+    include_memory: bool = True,
 ) -> Iterator[str]:
     """Run a streaming OpenAI tool-calling loop, yielding strictly monotonic cumulative text."""
-    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    full_system_prompt = system_prompt
+    if include_memory:
+        mem_block = load_memory_context()
+        if mem_block:
+            full_system_prompt = f"{system_prompt}\n\n{mem_block}"
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": full_system_prompt}]
     messages.extend(normalize_history(history))
     messages.append({"role": "user", "content": extract_text(prompt)})
 

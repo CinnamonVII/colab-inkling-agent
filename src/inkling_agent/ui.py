@@ -42,7 +42,8 @@ def build_gradio_demo(agent: ToolAgent) -> gr.ChatInterface:
         "title": f"{agent.config['tier']} — {agent.model_name}",
         "description": (
             f"Backend: `{agent.config['backend']}` | Context: `{agent.config['context_len']}` | "
-            "Tools: `run_python`, `run_bash`, `read_file`, `write_file`, `list_files`, `web_search`, `fetch_url`"
+            "Tools: `run_python`, `run_bash`, `read_file`, `write_file`, `list_files`, `web_search`, `fetch_url`, "
+            "`memory_read`, `memory_write`, `memory_list`, `memory_sync`"
         ),
         "additional_inputs": [
             gr.Textbox(value=DEFAULT_SYSTEM_PROMPT, label="System Prompt", lines=3),
