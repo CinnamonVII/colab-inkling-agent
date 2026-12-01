@@ -1,0 +1,624 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Inkling Coding Workbench</title>
+  <style>
+    :root {
+      --bg: #0e1014;
+      --surface: #161920;
+      --surface-alt: #1e222b;
+      --text: #e6e9ef;
+      --muted: #8f96a3;
+      --accent: #4c8dff;
+      --diff-add: #2ea043;
+      --diff-del: #f85149;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .app {
+      display: grid;
+      grid-template-columns: 270px 1fr;
+      height: 100vh;
+      overflow: hidden;
+    }
+    @media (max-width: 820px) {
+      .app { grid-template-columns: 1fr; }
+      .sidebar { display: none; }
+      .sidebar.open { display: flex; position: fixed; inset: 0 auto 0 0; width: 270px; z-index: 20; }
+    }
+    .sidebar {
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      padding: 16px;
+      overflow-y: auto;
+    }
+    .brand {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .meta {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-word;
+    }
+    .section-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .meter-track {
+      height: 6px;
+      background: var(--surface-alt);
+      overflow: hidden;
+      margin-top: 6px;
+    }
+    .meter-fill {
+      height: 100%;
+      background: var(--accent);
+      width: 0%;
+    }
+    .mode-group {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 4px;
+    }
+    button {
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 600;
+      background: var(--surface-alt);
+      color: var(--text);
+      border: none;
+      padding: 7px 10px;
+      cursor: pointer;
+    }
+    button:hover { background: #262b36; }
+    button.active, button.primary {
+      background: var(--accent);
+      color: #ffffff;
+    }
+    button.danger { background: #4a1e22; color: #ffd4d1; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .action-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+    }
+    .list-box {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 150px;
+      overflow-y: auto;
+    }
+    .list-item {
+      cursor: pointer;
+      color: var(--text);
+      padding: 2px 4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .list-item:hover { background: var(--surface-alt); }
+    details summary {
+      cursor: pointer;
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      user-select: none;
+    }
+    .settings-grid {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin-top: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .settings-grid label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .settings-grid input[type="number"],
+    .settings-grid textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: none;
+      padding: 6px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      width: 100%;
+    }
+    .main {
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 18px;
+      background: var(--surface);
+      font-size: 13px;
+    }
+    .menu-btn { display: none; }
+    @media (max-width: 820px) { .menu-btn { display: inline-block; } }
+    .feed {
+      flex: 1;
+      overflow-y: auto;
+      padding: 18px 22px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    .msg {
+      max-width: 920px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 12px 16px;
+      background: var(--surface);
+    }
+    .msg.user { background: var(--surface-alt); }
+    .msg-role {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+      margin-bottom: 6px;
+      text-transform: uppercase;
+    }
+    .msg-body {
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg-body pre {
+      background: var(--bg);
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.45;
+      margin: 8px 0;
+    }
+    .msg-body code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      background: var(--bg);
+      padding: 1px 4px;
+    }
+    .msg-body pre code { background: none; padding: 0; }
+    .block-thinking, .block-tool {
+      background: var(--bg);
+      padding: 8px 10px;
+      margin: 8px 0;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+    .block-tool-call {
+      color: var(--accent);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 700;
+      margin-top: 8px;
+    }
+    .diff-line-add { color: #7ee787; }
+    .diff-line-del { color: #ffa198; }
+    .approval-bar {
+      max-width: 920px;
+      width: 100%;
+      margin: 0 auto;
+      background: var(--surface-alt);
+      padding: 12px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .approval-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .composer-wrap {
+      background: var(--surface);
+      padding: 12px 22px 16px;
+    }
+    .composer {
+      max-width: 920px;
+      margin: 0 auto;
+      display: flex;
+      gap: 8px;
+      align-items: flex-end;
+    }
+    .composer textarea {
+      flex: 1;
+      resize: vertical;
+      min-height: 48px;
+      max-height: 220px;
+      background: var(--bg);
+      color: var(--text);
+      border: none;
+      padding: 10px 12px;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    .composer textarea:focus { outline: 2px solid var(--accent); }
+    .hints {
+      max-width: 920px;
+      margin: 6px auto 0;
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .hint-link { cursor: pointer; }
+    .hint-link:hover { color: var(--text); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div>
+        <div class="brand">Inkling Harness</div>
+        <div class="meta" id="modelMeta">Connecting...</div>
+      </div>
+
+      <div>
+        <div class="section-title">Context Budget</div>
+        <div class="meta" id="ctxMeta">0 / 32768 est. tokens</div>
+        <div class="meter-track"><div class="meter-fill" id="ctxFill"></div></div>
+      </div>
+
+      <div>
+        <div class="section-title">Approval Mode</div>
+        <div class="mode-group">
+          <button id="mode-auto" onclick="setMode('auto')">auto</button>
+          <button id="mode-ask" onclick="setMode('ask')">ask</button>
+          <button id="mode-plan" onclick="setMode('plan')">plan</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Workspace Actions</div>
+        <div class="action-grid">
+          <button onclick="runCommand('/diff')">/diff</button>
+          <button onclick="runCommand('/undo')">/undo</button>
+          <button onclick="runCommand('/compact')">/compact</button>
+          <button onclick="runCommand('/sync')">/sync</button>
+          <button onclick="runCommand('/status')">/status</button>
+          <button onclick="runCommand('/clear')">/clear</button>
+        </div>
+      </div>
+
+      <div>
+        <div class="section-title">Todos (<span id="todoCount">0</span>)</div>
+        <div class="list-box" id="todoList"><span class="meta">No active todos</span></div>
+      </div>
+
+      <details>
+        <summary>Skills (<span id="skillCount">0</span>)</summary>
+        <div class="list-box" id="skillList"></div>
+      </details>
+
+      <details>
+        <summary>MCP Servers (<span id="mcpCount">0</span>)</summary>
+        <div class="list-box" id="mcpList"></div>
+      </details>
+
+      <details>
+        <summary>Settings</summary>
+        <div class="settings-grid">
+          <label>Tools <input type="checkbox" id="optTools" checked /></label>
+          <label>Thinking <input type="checkbox" id="optThinking" checked /></label>
+          <label>Temp <input type="number" id="optTemp" step="0.05" min="0" max="1.5" value="0.6" /></label>
+          <label>Top P <input type="number" id="optTopP" step="0.05" min="0.1" max="1.0" value="1.0" /></label>
+          <label>Max Tokens <input type="number" id="optMaxTokens" step="256" min="256" max="8192" value="2048" /></label>
+          <label>Max Steps <input type="number" id="optMaxSteps" step="1" min="1" max="20" value="8" /></label>
+        </div>
+      </details>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div style="display:flex;align-items:center;gap:10px;">
+          <button class="menu-btn" onclick="document.getElementById('sidebar').classList.toggle('open')">Menu</button>
+          <span class="meta" id="topWorkdir">workspace: .</span>
+        </div>
+        <div class="meta" id="topSha">agent-stack: -</div>
+      </header>
+
+      <section class="feed" id="feed">
+        <div class="msg">
+          <div class="msg-role">System</div>
+          <div class="msg-body">Ready. Ask a coding task, invoke synced <code>agent-stack</code> skills/MCPs, or run slash commands (<code>/help</code>, <code>/mode ask</code>, <code>/diff</code>, <code>/undo</code>, <code>/compact</code>).</div>
+        </div>
+      </section>
+
+      <div id="approvalMount"></div>
+
+      <footer class="composer-wrap">
+        <div class="composer">
+          <textarea id="promptInput" placeholder="Ask Inkling 2 to inspect code, edit files, search docs, or type /help... (Enter to send, Shift+Enter for newline)"></textarea>
+          <button class="primary" id="sendBtn" onclick="sendCurrent()">Send</button>
+          <button class="danger" id="stopBtn" onclick="stopStream()" disabled>Stop</button>
+        </div>
+        <div class="hints">
+          <span class="hint-link" onclick="insertPrompt('Inspect this directory with glob_files and read_file, plan changes with todo_write, and verify with tests.')">inspect &amp; test</span>
+          <span class="hint-link" onclick="insertPrompt('Use mcp_list_tools on context7 and look up latest FastAPI WebSocket docs.')">context7 MCP</span>
+          <span class="hint-link" onclick="runCommand('/skills')">/skills</span>
+          <span class="hint-link" onclick="runCommand('/mcp')">/mcp</span>
+          <span class="hint-link" onclick="runCommand('/memory')">/memory</span>
+          <span class="hint-link" onclick="runCommand('/help')">/help</span>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <script>
+    let activeController = null;
+    let defaultsApplied = false;
+
+    function esc(s) {
+      return String(s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function renderFormatted(rawText) {
+      let text = esc(rawText || "");
+      // Render [Thinking]...[/Thinking]
+      text = text.replace(/\[Thinking\]\n([\s\S]*?)(\n\[\/Thinking\]|$)/g, (_, inner) => {
+        return `<details class="block-thinking" open><summary>Thinking</summary><pre>${inner}</pre></details>`;
+      });
+      // Render [Tool Call: `name`]\nArgs: `...`
+      text = text.replace(/\[Tool Call: `([^`]+)`\]\nArgs: `([^`]*)`/g, (_, name, args) => {
+        return `<div class="block-tool-call">&gt; ${name}(${args})</div>`;
+      });
+      // Render ```lang ... ```
+      text = text.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+        const colored = code.split("\n").map(line => {
+          if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-line-add">${line}</span>`;
+          if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-line-del">${line}</span>`;
+          return line;
+        }).join("\n");
+        return `<pre><code>${colored}</code></pre>`;
+      });
+      // Highlight unified diff lines outside fenced code blocks (e.g. /diff output)
+      text = text.split("\n").map(line => {
+        if (line.startsWith("+") && !line.startsWith("+++") && !line.includes("<span")) {
+          return `<span class="diff-line-add">${line}</span>`;
+        }
+        if (line.startsWith("-") && !line.startsWith("---") && !line.includes("<span")) {
+          return `<span class="diff-line-del">${line}</span>`;
+        }
+        return line;
+      }).join("\n");
+      text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+      return text;
+    }
+
+    function appendMsg(role, initialText) {
+      const feed = document.getElementById("feed");
+      const wrap = document.createElement("div");
+      wrap.className = "msg" + (role === "user" ? " user" : "");
+      const hdr = document.createElement("div");
+      hdr.className = "msg-role";
+      hdr.textContent = role;
+      const body = document.createElement("div");
+      body.className = "msg-body";
+      body.innerHTML = renderFormatted(initialText);
+      wrap.appendChild(hdr);
+      wrap.appendChild(body);
+      feed.appendChild(wrap);
+      feed.scrollTop = feed.scrollHeight;
+      return body;
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status");
+        const st = await res.json();
+        document.getElementById("modelMeta").textContent = `${st.tier} · ${st.model} (${st.backend})`;
+        document.getElementById("ctxMeta").textContent = `${st.est_tokens} / ${st.context_len} est. tokens (${st.edits_count} edits)`;
+        const pct = Math.min(100, Math.round((st.est_tokens / Math.max(st.context_len, 1)) * 100));
+        document.getElementById("ctxFill").style.width = `${pct}%`;
+        document.getElementById("topWorkdir").textContent = `workdir: ${st.workdir}`;
+        document.getElementById("topSha").textContent = `agent-stack: ${st.agent_stack_sha || "-"}`;
+
+        ["auto", "ask", "plan"].forEach(m => {
+          document.getElementById(`mode-${m}`).classList.toggle("active", st.mode === m);
+        });
+
+        const todoBox = document.getElementById("todoList");
+        document.getElementById("todoCount").textContent = st.todos.length;
+        if (!st.todos.length) {
+          todoBox.innerHTML = `<span class="meta">No active todos</span>`;
+        } else {
+          const mark = { pending: "[ ]", in_progress: "[~]", completed: "[x]" };
+          todoBox.innerHTML = st.todos.map(t => `<div class="list-item">${mark[t.status] || "[ ]"} ${esc(t.title)}</div>`).join("");
+        }
+
+        const skillBox = document.getElementById("skillList");
+        document.getElementById("skillCount").textContent = st.skills.length;
+        skillBox.innerHTML = st.skills.map(s => `<div class="list-item" onclick="insertPrompt('Read skill ${esc(s)} first and apply it to my task: ')">${esc(s)}</div>`).join("") || `<span class="meta">None</span>`;
+
+        const mcpBox = document.getElementById("mcpList");
+        document.getElementById("mcpCount").textContent = st.mcp_servers.length;
+        mcpBox.innerHTML = st.mcp_servers.map(m => `<div class="list-item">${esc(m.name)} (${esc(m.status)})</div>`).join("") || `<span class="meta">None</span>`;
+
+        if (!defaultsApplied) {
+          document.getElementById("optTemp").value = st.default_temp;
+          document.getElementById("optTopP").value = st.default_top_p;
+          defaultsApplied = true;
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function insertPrompt(txt) {
+      const el = document.getElementById("promptInput");
+      el.value = txt;
+      el.focus();
+    }
+
+    async function setMode(mode) {
+      await runCommand(`/mode ${mode}`);
+    }
+
+    async function runCommand(cmdText) {
+      appendMsg("user", cmdText);
+      const body = appendMsg("harness", "Running...");
+      const res = await fetch("/api/command", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ command: cmdText }),
+      });
+      const data = await res.json();
+      body.innerHTML = renderFormatted(data.output || "(ok)");
+      await refreshStatus();
+    }
+
+    function showApproval(req) {
+      const mount = document.getElementById("approvalMount");
+      mount.innerHTML = `
+        <div class="approval-bar">
+          <div class="section-title">Approval Required: <code>${esc(req.tool)}</code></div>
+          <div class="meta">${esc(req.args)}</div>
+          <div class="approval-actions">
+            <button class="primary" onclick="resolveApproval('${esc(req.id)}', 'y')">Allow once</button>
+            <button onclick="resolveApproval('${esc(req.id)}', 'a')">Always allow ${esc(req.tool)}</button>
+            <button class="danger" onclick="resolveApproval('${esc(req.id)}', 'n')">Deny</button>
+          </div>
+        </div>
+      `;
+    }
+
+    async function resolveApproval(id, decision) {
+      document.getElementById("approvalMount").innerHTML = "";
+      await fetch("/api/approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id, decision }),
+      });
+    }
+
+    function stopStream() {
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
+    }
+
+    async function sendCurrent() {
+      const input = document.getElementById("promptInput");
+      const msg = input.value.trim();
+      if (!msg) return;
+      input.value = "";
+
+      if (msg.startsWith("/")) {
+        await runCommand(msg);
+        return;
+      }
+
+      appendMsg("user", msg);
+      const body = appendMsg("assistant", "");
+      const sendBtn = document.getElementById("sendBtn");
+      const stopBtn = document.getElementById("stopBtn");
+      sendBtn.disabled = true;
+      stopBtn.disabled = false;
+      activeController = new AbortController();
+
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: activeController.signal,
+          body: JSON.stringify({
+            message: msg,
+            tools_enabled: document.getElementById("optTools").checked,
+            show_thinking: document.getElementById("optThinking").checked,
+            temperature: parseFloat(document.getElementById("optTemp").value),
+            top_p: parseFloat(document.getElementById("optTopP").value),
+            max_tokens: parseInt(document.getElementById("optMaxTokens").value, 10),
+            max_tool_steps: parseInt(document.getElementById("optMaxSteps").value, 10),
+          }),
+        });
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+          const frames = buf.split("\n\n");
+          buf = frames.pop() || "";
+          for (const frame of frames) {
+            for (const line of frame.split("\n")) {
+              if (!line.startsWith("data: ")) continue;
+              const payload = JSON.parse(line.slice(6));
+              if (payload.type === "chunk") {
+                body.innerHTML = renderFormatted(payload.text);
+                const feed = document.getElementById("feed");
+                feed.scrollTop = feed.scrollHeight;
+              } else if (payload.type === "approval") {
+                showApproval(payload);
+              } else if (payload.type === "error") {
+                body.innerHTML = renderFormatted(`ERROR: ${payload.error}`);
+              }
+            }
+          }
+        }
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          body.innerHTML = renderFormatted(`ERROR: ${err.message}`);
+        }
+      } finally {
+        document.getElementById("approvalMount").innerHTML = "";
+        sendBtn.disabled = false;
+        stopBtn.disabled = true;
+        activeController = null;
+        await refreshStatus();
+      }
+    }
+
+    document.getElementById("promptInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendCurrent();
+      }
+    });
+
+    refreshStatus();
+  </script>
+</body>
+</html>

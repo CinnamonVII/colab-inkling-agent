@@ -1,5 +1,4 @@
 openai>=1.50.0
-gradio>=5.0.0
 huggingface_hub>=0.25.0
 requests>=2.31.0
 ddgs>=7.0.0

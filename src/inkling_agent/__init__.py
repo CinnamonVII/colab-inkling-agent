@@ -9,11 +9,13 @@ from .agent_stack import (
 )
 from .bootstrap import bootstrap_setup, run_all
 from .config import detect_gpu_and_tier, resolve_tier_config
+from .harness import CodingHarness, run_cli
 from .mcp_hub import MCP_HUB, tool_mcp_call, tool_mcp_list_servers, tool_mcp_list_tools
 from .memory import configure_memory, load_memory_context, memory_list, memory_read, memory_sync, memory_write
 from .tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call
 
 __all__ = [
+    "CodingHarness",
     "DEFAULT_SYSTEM_PROMPT",
     "MCP_HUB",
     "TOOL_DISPATCH",
@@ -34,6 +36,7 @@ __all__ = [
     "memory_write",
     "resolve_tier_config",
     "run_all",
+    "run_cli",
     "stream_agent",
     "sync_agent_stack",
     "tool_mcp_call",

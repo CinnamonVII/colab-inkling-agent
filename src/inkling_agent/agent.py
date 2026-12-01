@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from openai import OpenAI
 
@@ -15,24 +15,20 @@ from .memory import load_memory_context
 from .tools import TOOL_SCHEMAS, execute_tool_call
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are an autonomous coding, research, and reasoning assistant running inside Google Colab.\n"
-    "You have access to:\n"
-    "- Colab/web tools: run_python, run_bash, read_file, write_file, list_files, web_search, fetch_url\n"
-    "- Persistent GitHub memory tools: memory_read, memory_write, memory_list, memory_sync\n"
-    "- Synced agent-stack Skills & MCP tools: read_skill, list_skills, sync_agent_stack, mcp_list_servers, mcp_list_tools, mcp_call\n"
+    "You are an autonomous software engineering and reasoning agent.\n"
+    "Tools: read_file, edit_file (prefer for existing files), write_file, grep_search, glob_files, list_files, "
+    "run_bash, run_python, todo_write, web_search, fetch_url, memory_*, read_skill/list_skills/sync_agent_stack, mcp_*.\n"
     "Rules:\n"
-    "1. Whenever a task needs live facts, file inspection, code execution, library docs, or verification, invoke the tool directly "
-    "instead of narrating that you are about to call it or guessing results.\n"
-    "2. If a task matches one of your synced skills, call `read_skill(name)` first and follow its workflow.\n"
-    "3. Use `mcp_list_tools(server)` + `mcp_call(server, tool, arguments)` whenever an agent-stack MCP (e.g. context7) fits the task.\n"
-    "4. Base every claim about files, command outputs, or tool results on actual tool responses, and save durable preferences with `memory_write`."
+    "1. Inspect before editing (`read_file` / `grep_search`). Use tools directly instead of narrating what you will do.\n"
+    "2. If a synced skill applies, call `read_skill(name)` first. Use `todo_write` on multi-step changes and verify edits with tests.\n"
+    "3. Base every claim strictly on observed tool outputs."
 )
 
 _RAW_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
 
 def extract_text(content: Any) -> str:
-    """Normalize plain string or Gradio 6 structured content blocks to plain text."""
+    """Normalize plain string or structured content blocks to plain text."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -47,7 +43,7 @@ def extract_text(content: Any) -> str:
 
 
 def normalize_history(history: Any) -> list[dict[str, str]]:
-    """Convert Gradio message dicts or legacy tuple pairs into OpenAI chat messages."""
+    """Convert message dicts or legacy tuple pairs into OpenAI chat messages."""
     messages: list[dict[str, str]] = []
     for item in history or []:
         if isinstance(item, dict) and "role" in item and "content" in item:
@@ -105,13 +101,17 @@ def stream_agent(
     temperature: float = 0.6,
     top_p: float = 1.0,
     show_thinking: bool = True,
-    max_tool_steps: int = 6,
+    max_tool_steps: int = 8,
     include_memory: bool = True,
+    tool_executor: Callable[[str, Any], str] | None = None,
+    extra_system_context: str = "",
 ) -> Iterator[str]:
     """Run a streaming OpenAI tool-calling loop, yielding strictly monotonic cumulative text."""
     maybe_sync_agent_stack()
 
     system_sections = [system_prompt]
+    if extra_system_context:
+        system_sections.append(extra_system_context)
     if include_memory:
         for block in (
             load_memory_context(),
@@ -126,8 +126,10 @@ def stream_agent(
     messages.extend(normalize_history(history))
     messages.append({"role": "user", "content": extract_text(prompt)})
 
+    exec_fn = tool_executor or execute_tool_call
     transcript_prefix = ""
     steps_limit = max(1, int(max_tool_steps)) if tools_enabled else 1
+    last_failed_call: tuple[str, str] | None = None
 
     for step in range(steps_limit):
         req_kwargs: dict[str, Any] = {
@@ -226,7 +228,18 @@ def stream_agent(
             transcript_prefix += f"\n[Tool Call: `{fn_name}`]\nArgs: `{raw_args}`\n"
             yield transcript_prefix
 
-            tool_output = execute_tool_call(fn_name, raw_args)
+            tool_output = exec_fn(fn_name, raw_args)
+            sig = (fn_name, raw_args.strip())
+            if tool_output.startswith("ERROR"):
+                if last_failed_call == sig:
+                    tool_output += (
+                        "\n[Loop Guard] You repeated the exact same failing call twice. "
+                        "Inspect inputs with `read_file`/`grep_search` or change strategy."
+                    )
+                last_failed_call = sig
+            else:
+                last_failed_call = None
+
             messages.append(
                 {
                     "role": "tool",
@@ -300,23 +313,27 @@ class ToolAgent:
         self.model_name = model_name
         self.client = client or OpenAI(base_url=config["api_base_url"], api_key="colab-local")
 
+    def _with_sampling_defaults(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+        merged = dict(kwargs)
+        if merged.get("temperature") is None:
+            merged["temperature"] = float(self.config["default_temp"])
+        if merged.get("top_p") is None:
+            merged["top_p"] = float(self.config["default_top_p"])
+        return merged
+
     def stream(self, prompt: Any, history: Any = None, **kwargs) -> Iterator[str]:
-        kwargs.setdefault("temperature", float(self.config["default_temp"]))
-        kwargs.setdefault("top_p", float(self.config["default_top_p"]))
         return stream_agent(
             client=self.client,
             model_name=self.model_name,
             prompt=prompt,
             history=history,
-            **kwargs,
+            **self._with_sampling_defaults(kwargs),
         )
 
     def ask(self, prompt: str, **kwargs) -> str:
-        kwargs.setdefault("temperature", float(self.config["default_temp"]))
-        kwargs.setdefault("top_p", float(self.config["default_top_p"]))
         return ask_agent(
             client=self.client,
             model_name=self.model_name,
             prompt=prompt,
-            **kwargs,
+            **self._with_sampling_defaults(kwargs),
         )

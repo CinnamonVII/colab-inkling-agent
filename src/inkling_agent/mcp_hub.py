@@ -18,7 +18,7 @@ MAX_MCP_OUTPUT_CHARS = 8000
 
 
 def _run_coro(coro: Any, timeout: float = 45.0) -> Any:
-    """Execute an async coroutine safely even inside a running Jupyter/Gradio event loop."""
+    """Execute an async coroutine safely even inside a running Jupyter/Web event loop."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:

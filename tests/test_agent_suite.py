@@ -7,8 +7,10 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -16,7 +18,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 # Provide lightweight module stubs if optional runtime deps are absent locally
-for mod_name in ("openai", "ddgs", "bs4", "gradio"):
+for mod_name in ("openai", "ddgs", "bs4"):
     if mod_name not in sys.modules:
         stub = types.ModuleType(mod_name)
         if mod_name == "openai":
@@ -25,14 +27,9 @@ for mod_name in ("openai", "ddgs", "bs4", "gradio"):
             stub.DDGS = MagicMock()
         elif mod_name == "bs4":
             stub.BeautifulSoup = MagicMock()
-        elif mod_name == "gradio":
-            stub.ChatInterface = MagicMock()
-            stub.Textbox = MagicMock()
-            stub.Checkbox = MagicMock()
-            stub.Slider = MagicMock()
         sys.modules[mod_name] = stub
 
-from inkling_agent.agent import extract_fallback_tool_calls, stream_agent  # noqa: E402
+from inkling_agent.agent import ToolAgent, extract_fallback_tool_calls, stream_agent  # noqa: E402
 from inkling_agent.agent_stack import (  # noqa: E402
     AGENT_STACK_CONFIG,
     configure_agent_stack,
@@ -41,10 +38,12 @@ from inkling_agent.agent_stack import (  # noqa: E402
     sync_agent_stack,
 )
 from inkling_agent.config import resolve_tier_config  # noqa: E402
+from inkling_agent.harness import CodingHarness, load_project_instructions  # noqa: E402
 from inkling_agent.mcp_hub import MCP_HUB  # noqa: E402
 from inkling_agent.memory import MEMORY_CONFIG, configure_memory, load_memory_context  # noqa: E402
 from inkling_agent.server import build_server_command  # noqa: E402
-from inkling_agent.tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call  # noqa: E402
+from inkling_agent.tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call, set_harness_hooks  # noqa: E402
+from inkling_agent.ui import create_web_server  # noqa: E402
 
 
 def _make_chunk(content=None, reasoning=None, tool_calls=None):
@@ -363,6 +362,197 @@ class TestAgentStackSyncAndMcp(unittest.TestCase):
                     json.dumps({"server": "context7", "tool": "resolve-library-id", "arguments": {"libraryName": "nextjs"}}),
                 )
             self.assertEqual(out, "Resolved /vercel/next.js")
+
+
+class TestCodingHarnessAndSurgicalTools(unittest.TestCase):
+    def tearDown(self):
+        set_harness_hooks(None)
+
+    def test_edit_grep_glob_and_todo_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "app.py"
+            execute_tool_call("write_file", json.dumps({"path": str(p), "content": "def add(a, b):\n    return a - b\n"}))
+
+            # Ambiguous/missing error + exact replacement unified diff
+            miss = execute_tool_call(
+                "edit_file",
+                json.dumps({"path": str(p), "target": "return a * b", "replacement": "return a + b"}),
+            )
+            self.assertIn("ERROR: Target block not found", miss)
+
+            diff_res = execute_tool_call(
+                "edit_file",
+                json.dumps({"path": str(p), "target": "    return a - b", "replacement": "    return a + b"}),
+            )
+            self.assertIn("OK: Edited", diff_res)
+            self.assertIn("-    return a - b", diff_res)
+            self.assertIn("+    return a + b", diff_res)
+
+            grep_res = execute_tool_call(
+                "grep_search",
+                json.dumps({"pattern": r"return a \+ b", "path": tmp, "file_glob": "*.py"}),
+            )
+            self.assertIn("app.py:2:", grep_res)
+
+            glob_res = execute_tool_call("glob_files", json.dumps({"pattern": "**/*.py", "directory": tmp}))
+            self.assertIn("app.py", glob_res)
+
+            todo_res = execute_tool_call(
+                "todo_write",
+                json.dumps({"todos": [{"title": "Fix add()", "status": "completed"}]}),
+            )
+            self.assertIn("[x] Fix add()", todo_res)
+
+    def test_harness_modes_diff_undo_agents_md_and_compaction(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "AGENTS.md").write_text("Always run pytest before finishing.", encoding="utf-8")
+            self.assertIn("Always run pytest", load_project_instructions(tmp_path))
+
+            mock_client = MagicMock()
+            cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 400, "default_temp": 0.6, "default_top_p": 1.0}
+            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+
+            decisions = []
+            harness = CodingHarness(
+                agent=agent,
+                workdir=tmp_path,
+                mode="plan",
+                approval_cb=lambda fn, args: decisions.append(fn) or "y",
+                auto_compact_ratio=0.75,
+            )
+
+            # Plan mode blocks mutating tools
+            blocked = harness._guarded_execute("write_file", json.dumps({"path": str(tmp_path / "x.py"), "content": "1"}))
+            self.assertIn("BLOCKED (plan mode)", blocked)
+
+            # Ask mode delegates to approval_cb
+            _, mode_msg = harness.handle_command("/mode ask")
+            self.assertIn("ask", mode_msg)
+            allowed = harness._guarded_execute("write_file", json.dumps({"path": str(tmp_path / "x.py"), "content": "v1\n"}))
+            self.assertIn("OK: Wrote", allowed)
+            self.assertEqual(decisions, ["write_file"])
+
+            # Edit then inspect /diff and revert via /undo
+            harness.handle_command("/mode auto")
+            harness._guarded_execute(
+                "edit_file",
+                json.dumps({"path": str(tmp_path / "x.py"), "target": "v1", "replacement": "v2"}),
+            )
+            _, diff_out = harness.handle_command("/diff")
+            self.assertIn("before/x.py (new file)", diff_out)
+            self.assertIn("+v2", diff_out)
+
+            _, undo1 = harness.handle_command("/undo")
+            self.assertIn("Reverted", undo1)
+            self.assertEqual((tmp_path / "x.py").read_text(encoding="utf-8"), "v1\n")
+
+            _, undo2 = harness.handle_command("/undo")
+            self.assertIn("removed newly created file", undo2)
+            self.assertFalse((tmp_path / "x.py").exists())
+
+            # Compaction summarizes older turns while keeping the last 4 messages verbatim
+            harness.history = [
+                {"role": "user", "content": f"old user msg {i} " + ("x" * 200)}
+                if i % 2 == 0
+                else {"role": "assistant", "content": f"old bot msg {i}"}
+                for i in range(8)
+            ]
+            mock_client.chat.completions.create.return_value = types.SimpleNamespace(
+                choices=[types.SimpleNamespace(message=types.SimpleNamespace(content="Summarized prior work."))]
+            )
+            _, cmp_out = harness.handle_command("/compact")
+            self.assertIn("Compacted 4 older messages", cmp_out)
+            self.assertEqual(len(harness.history), 5)
+            self.assertIn("[COMPACTED SESSION SUMMARY]", harness.history[0]["content"])
+
+    def test_loop_guard_flags_repeated_failing_tool_call(self):
+        round1 = [_make_chunk(tool_calls=[{"index": 0, "id": "tc1", "name": "read_file", "arguments": '{"path": "/nope"}'}])]
+        round2 = [_make_chunk(tool_calls=[{"index": 0, "id": "tc2", "name": "read_file", "arguments": '{"path": "/nope"}'}])]
+        round3 = [_make_chunk(content="Stopped retrying.")]
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = [iter(round1), iter(round2), iter(round3)]
+
+        yields = list(stream_agent(mock_client, "inkling-2", "Read /nope", include_memory=False))
+        self.assertIn("Loop Guard", yields[-1])
+
+
+class TestCustomWebWorkbench(unittest.TestCase):
+    def tearDown(self):
+        set_harness_hooks(None)
+
+    def test_http_ui_status_command_sse_and_ask_approval(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_client = MagicMock()
+            round1 = [_make_chunk(tool_calls=[{"index": 0, "id": "tc1", "name": "run_python", "arguments": '{"code": "6 * 7"}'}])]
+            round2 = [_make_chunk(content="42 confirmed.")]
+            mock_client.chat.completions.create.side_effect = [iter(round1), iter(round2)]
+
+            cfg = {
+                "tier": "L4_24GB",
+                "backend": "llama",
+                "api_base_url": "http://127.0.0.1:8000/v1",
+                "context_len": 32768,
+                "default_temp": 0.6,
+                "default_top_p": 1.0,
+            }
+            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+            harness = CodingHarness(agent=agent, workdir=tmp, mode="auto")
+            srv = create_web_server(agent=agent, harness=harness, host="127.0.0.1", port=0, quiet=True)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+
+            try:
+                base = f"http://127.0.0.1:{port}"
+                html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
+                self.assertIn("Inkling Coding Workbench", html)
+
+                st = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
+                self.assertEqual(st["tier"], "L4_24GB")
+                self.assertEqual(st["mode"], "auto")
+
+                cmd_req = urllib.request.Request(
+                    f"{base}/api/command",
+                    data=json.dumps({"command": "/mode ask"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                cmd_res = json.loads(urllib.request.urlopen(cmd_req).read().decode("utf-8"))
+                self.assertEqual(cmd_res["status"]["mode"], "ask")
+
+                chat_req = urllib.request.Request(
+                    f"{base}/api/chat",
+                    data=json.dumps({"message": "Run 6*7", "tools_enabled": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                events = []
+                with urllib.request.urlopen(chat_req, timeout=10) as resp:
+                    for raw_line in resp:
+                        line = raw_line.decode("utf-8").strip()
+                        if not line.startswith("data: "):
+                            continue
+                        ev = json.loads(line[6:])
+                        events.append(ev)
+                        if ev["type"] == "approval":
+                            app_req = urllib.request.Request(
+                                f"{base}/api/approve",
+                                data=json.dumps({"id": ev["id"], "decision": "y"}).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            urllib.request.urlopen(app_req, timeout=5).read()
+
+                types_seen = [e["type"] for e in events]
+                self.assertIn("approval", types_seen)
+                self.assertIn("done", types_seen)
+                final_chunk = [e["text"] for e in events if e["type"] == "chunk"][-1]
+                self.assertIn("42 confirmed.", final_chunk)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

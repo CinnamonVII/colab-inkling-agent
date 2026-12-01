@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import difflib
+import fnmatch
 import io
 import json
 import os
+import re
 import subprocess
 import traceback
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 from bs4 import BeautifulSoup
@@ -22,6 +25,35 @@ from .memory import memory_list, memory_read, memory_sync, memory_write
 
 MAX_TOOL_OUTPUT_CHARS = 8000
 TOOL_PYTHON_NS: dict[str, Any] = {"__name__": "__colab_tool__"}
+MUTATING_TOOLS = {
+    "run_python",
+    "run_bash",
+    "write_file",
+    "edit_file",
+    "memory_write",
+    "memory_sync",
+    "mcp_call",
+}
+
+_HARNESS_STATE: dict[str, Any] = {
+    "on_file_change": None,  # Optional Callable[[Path, bool, str | None, str], None]
+    "todos": [],
+}
+
+
+def set_harness_hooks(on_file_change: Callable[[Path, bool, str | None, str], None] | None = None) -> None:
+    """Attach or clear session callbacks for file edit tracking."""
+    _HARNESS_STATE["on_file_change"] = on_file_change
+
+
+def get_session_todos() -> list[dict[str, str]]:
+    """Return a copy of the active structured task checklist."""
+    return list(_HARNESS_STATE["todos"])
+
+
+def set_session_todos(todos: list[dict[str, str]]) -> None:
+    """Replace the active structured task checklist."""
+    _HARNESS_STATE["todos"] = list(todos)
 
 
 def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
@@ -105,15 +137,169 @@ def tool_read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
         return f"ERROR reading file: {exc}"
 
 
+def _record_snapshot_and_write(p: Path, new_text: str) -> None:
+    existed = p.exists()
+    prev_text = p.read_text(encoding="utf-8", errors="replace") if existed else None
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(new_text, encoding="utf-8")
+    cb = _HARNESS_STATE.get("on_file_change")
+    if cb is not None:
+        cb(p.resolve(), existed, prev_text, new_text)
+
+
 def tool_write_file(path: str, content: str) -> str:
     """Write or overwrite a local file, creating parent directories automatically."""
     p = Path(path).expanduser()
     try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(content, encoding="utf-8")
+        _record_snapshot_and_write(p, content)
         return f"OK: Wrote {len(content)} chars ({len(content.splitlines())} lines) to {p}"
     except Exception as exc:
         return f"ERROR writing file: {exc}"
+
+
+def tool_edit_file(path: str, target: str, replacement: str, replace_all: bool = False) -> str:
+    """Apply an exact search-and-replace edit to an existing file and return a unified diff."""
+    p = Path(path).expanduser()
+    if not p.exists():
+        return f"ERROR: File not found: {p}"
+    if p.is_dir():
+        return f"ERROR: Path is a directory: {p}"
+    if not target:
+        return "ERROR: 'target' must not be empty."
+
+    try:
+        original = p.read_text(encoding="utf-8", errors="replace")
+    except Exception as exc:
+        return f"ERROR reading file: {exc}"
+
+    count = original.count(target)
+    if count == 0:
+        return (
+            f"ERROR: Target block not found in {p}. "
+            "Read the file first with read_file to copy exact whitespace and indentation."
+        )
+    if count > 1 and not replace_all:
+        return (
+            f"ERROR: Target matched {count} times in {p}. "
+            "Include more surrounding context lines to make target unique, or pass replace_all=True."
+        )
+
+    updated = original.replace(target, replacement) if replace_all else original.replace(target, replacement, 1)
+    if updated == original:
+        return f"No changes made to {p} (replacement matched existing text)."
+
+    try:
+        _record_snapshot_and_write(p, updated)
+    except Exception as exc:
+        return f"ERROR writing edited file: {exc}"
+
+    diff_lines = list(
+        difflib.unified_diff(
+            original.splitlines(keepends=True),
+            updated.splitlines(keepends=True),
+            fromfile=f"a/{p}",
+            tofile=f"b/{p}",
+            n=2,
+        )
+    )
+    diff_text = "".join(diff_lines) if diff_lines else "(updated)"
+    return _truncate(f"OK: Edited {p} ({count if replace_all else 1} replacement(s)).\n{diff_text}")
+
+
+def tool_grep_search(
+    pattern: str,
+    path: str = ".",
+    file_glob: str = "",
+    max_results: int = 60,
+) -> str:
+    """Search files under `path` for a regex or literal pattern, returning file:line: text."""
+    root = Path(path).expanduser()
+    if not root.exists():
+        return f"ERROR: Path not found: {root}"
+    try:
+        regex = re.compile(pattern)
+    except re.error as exc:
+        return f"ERROR: Invalid regex '{pattern}': {exc}"
+
+    skip = {".git", "node_modules", "__pycache__", ".ipynb_checkpoints", ".agent_stack_cache", ".venv"}
+    limit = min(max(int(max_results), 1), 200)
+    matches: list[str] = []
+
+    def _scan_file(fpath: Path, label: str) -> None:
+        if file_glob and not fnmatch.fnmatch(fpath.name, file_glob) and not fnmatch.fnmatch(label, file_glob):
+            return
+        try:
+            raw = fpath.read_bytes()
+            if b"\x00" in raw[:4096]:
+                return
+            text = raw.decode("utf-8", errors="replace")
+        except Exception:
+            return
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if regex.search(line):
+                matches.append(f"{label}:{lineno}: {line.rstrip()}")
+                if len(matches) >= limit:
+                    return
+
+    if root.is_file():
+        _scan_file(root, str(root))
+    else:
+        for current, dirs, files in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if d not in skip)
+            for fname in sorted(files):
+                fpath = Path(current) / fname
+                rel = str(fpath.relative_to(root))
+                _scan_file(fpath, rel)
+                if len(matches) >= limit:
+                    break
+            if len(matches) >= limit:
+                matches.append("... [match limit reached]")
+                break
+
+    return _truncate("\n".join(matches) if matches else f"No matches for /{pattern}/ in {root}")
+
+
+def tool_glob_files(pattern: str, directory: str = ".", max_results: int = 200) -> str:
+    """Find files matching a glob pattern (e.g. '**/*.py') under `directory`."""
+    root = Path(directory).expanduser()
+    if not root.exists():
+        return f"ERROR: Directory not found: {root}"
+    skip = {".git", "node_modules", "__pycache__", ".ipynb_checkpoints", ".agent_stack_cache", ".venv"}
+    limit = min(max(int(max_results), 1), 500)
+    found: list[str] = []
+    for p in sorted(root.glob(pattern)):
+        rel = p.relative_to(root)
+        if any(part in skip for part in rel.parts):
+            continue
+        found.append(str(rel) + ("/" if p.is_dir() else ""))
+        if len(found) >= limit:
+            found.append("... [result limit reached]")
+            break
+    return "\n".join(found) if found else f"No files matched '{pattern}' in {root}"
+
+
+def tool_todo_write(todos: list[dict[str, str]]) -> str:
+    """Update the structured task checklist for multi-step coding tasks."""
+    if not isinstance(todos, list):
+        return "ERROR: 'todos' must be a list of {title, status} objects."
+    valid_statuses = {"pending", "in_progress", "completed"}
+    cleaned: list[dict[str, str]] = []
+    for idx, item in enumerate(todos, 1):
+        if not isinstance(item, dict):
+            return f"ERROR: Todo #{idx} must be an object."
+        title = str(item.get("title") or item.get("content") or "").strip()
+        status = str(item.get("status") or "pending").strip().lower()
+        if not title:
+            return f"ERROR: Todo #{idx} is missing 'title'."
+        if status not in valid_statuses:
+            return f"ERROR: Invalid status '{status}' for '{title}'. Use pending | in_progress | completed."
+        cleaned.append({"title": title, "status": status})
+
+    set_session_todos(cleaned)
+    if not cleaned:
+        return "Cleared task checklist."
+    markers = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+    return "Updated checklist:\n" + "\n".join(f"{markers[t['status']]} {t['title']}" for t in cleaned)
 
 
 def tool_list_files(directory: str = ".") -> str:
@@ -185,7 +371,11 @@ TOOL_DISPATCH = {
     "run_bash": tool_run_bash,
     "read_file": tool_read_file,
     "write_file": tool_write_file,
+    "edit_file": tool_edit_file,
+    "grep_search": tool_grep_search,
+    "glob_files": tool_glob_files,
     "list_files": tool_list_files,
+    "todo_write": tool_todo_write,
     "web_search": tool_web_search,
     "fetch_url": tool_fetch_url,
     "memory_read": memory_read,
@@ -250,7 +440,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Write or overwrite text into a local file (creates parent directories).",
+            "description": "Create or completely overwrite a file (prefer edit_file for modifying existing files).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -264,6 +454,55 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "edit_file",
+            "description": "Surgical search-and-replace edit in an existing file; returns a unified diff.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File path to edit."},
+                    "target": {"type": "string", "description": "Exact existing text block to replace."},
+                    "replacement": {"type": "string", "description": "New text replacing target."},
+                    "replace_all": {"type": "boolean", "description": "Replace all occurrences (default False)."},
+                },
+                "required": ["path", "target", "replacement"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grep_search",
+            "description": "Search files for a regex pattern and return file:line matches.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regular expression or literal string."},
+                    "path": {"type": "string", "description": "File or root directory (default '.')."},
+                    "file_glob": {"type": "string", "description": "Optional filename filter, e.g. '*.py'."},
+                    "max_results": {"type": "integer", "description": "Max matching lines (default 60)."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "glob_files",
+            "description": "Find files matching a glob pattern (e.g. '**/*.py').",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Glob pattern."},
+                    "directory": {"type": "string", "description": "Root directory (default '.')."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "list_files",
             "description": "List files and subdirectories inside a directory.",
             "parameters": {
@@ -271,6 +510,30 @@ TOOL_SCHEMAS = [
                 "properties": {
                     "directory": {"type": "string", "description": "Directory path (default '.')."}
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_write",
+            "description": "Maintain a structured task checklist (pending / in_progress / completed) during multi-step work.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                            },
+                            "required": ["title", "status"],
+                        },
+                    }
+                },
+                "required": ["todos"],
             },
         },
     },

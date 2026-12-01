@@ -1,6 +1,6 @@
 # colab-inkling-agent
 
-One-cell Google Colab Pro launcher that automatically detects your attached GPU, installs the matching inference runtime with OpenAI tool calling enabled, wires up local + web tools, and opens a Gradio web chat UI.
+One-cell Google Colab Pro launcher that automatically detects your attached GPU, installs the matching inference runtime with OpenAI tool calling enabled, wires up local + web tools, and opens a fast custom **Coding Workbench Web UI** (plus an interactive `inkling` CLI).
 
 ## GPU Tiers & Tool Support
 
@@ -14,12 +14,23 @@ One-cell Google Colab Pro launcher that automatically detects your attached GPU,
 
 - `run_python` — stateful Python sandbox with `stdout`, `stderr`, and expression return capture
 - `run_bash` — shell command runner inside the Colab VM
-- `read_file` / `write_file` / `list_files` — local workspace file tools
+- `read_file` / `edit_file` / `write_file` / `grep_search` / `glob_files` / `list_files` — surgical diff-based code editing and repo search
+- `todo_write` — structured task checklist (`pending`, `in_progress`, `completed`)
 - `web_search` — keyless DuckDuckGo search (`ddgs`)
 - `fetch_url` — webpage text extraction (`requests` + `beautifulsoup4`)
 - `memory_read` / `memory_write` / `memory_list` / `memory_sync` — persistent markdown memory under [`memory/`](memory/MEMORY.md) synced to GitHub
 - `sync_agent_stack` / `list_skills` / `read_skill` — live sync + on-demand skill loading from `CinnamonVII/agent-stack`
 - `mcp_list_servers` / `mcp_list_tools` / `mcp_call` — live MCP client bridging remote HTTP and local stdio MCP servers from `agent-stack/data/mcp.json`
+
+## Coding Harness (`CodingHarness` + `inkling` CLI)
+
+Designed specifically to keep prompt overhead lean inside Inkling 2 Mini's 32K context window while providing Claude Code / Codex / Antigravity workflows in both the custom **Web Workbench UI** (`ui.py` over SSE + `cloudflared`/Colab proxy) and **terminal CLI**:
+
+- **Project Context:** Auto-loads `AGENTS.md` / `CLAUDE.md` from the active workspace.
+- **Approval Modes (`/mode auto | ask | plan`):** Full auto execution, per-tool confirmation, or read-only planning mode.
+- **Session Diffs & Rollback (`/diff`, `/undo`):** Unified diffs of every session edit and one-command undo.
+- **Auto-Compaction (`/compact`):** Automatically summarizes older turns at 75% of the model's context limit while keeping recent turns verbatim.
+- **Terminal CLI:** Run `inkling` (interactive REPL) or `inkling -p "Fix failing test"` in a Colab Terminal once the local server is up.
 
 ## Auto-Syncing Skills & MCPs from `agent-stack`
 

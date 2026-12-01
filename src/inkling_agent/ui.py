@@ -1,100 +1,343 @@
-"""Gradio web chat UI wired to ToolAgent."""
+"""Zero-dependency stdlib HTTP + SSE Custom Coding Workbench UI (replaces Gradio)."""
 
 from __future__ import annotations
 
-import inspect
-
-import gradio as gr
+import json
+import os
+import queue
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
 
 from .agent import DEFAULT_SYSTEM_PROMPT, ToolAgent
+from .agent_stack import AGENT_STACK_CONFIG
+from .harness import CodingHarness
+from .mcp_hub import MCP_HUB
+from .tools import get_session_todos
+
+_HTML_PATH = Path(__file__).with_name("web_ui.html")
+_ACTIVE_WEB: dict[str, Any] = {"server": None, "thread": None, "tunnel": None}
 
 
-def build_gradio_demo(agent: ToolAgent) -> gr.ChatInterface:
-    """Create a Gradio 5 & 6 compatible ChatInterface for the tool-enabled agent."""
-    default_temp = float(agent.config["default_temp"])
-    default_top_p = float(agent.config["default_top_p"])
+def _list_skill_names() -> list[str]:
+    skills_dir = AGENT_STACK_CONFIG.skills_dir
+    if not skills_dir.exists():
+        return []
+    return sorted(
+        p.name for p in skills_dir.iterdir() if p.is_dir() and (p / "SKILL.md").exists()
+    )
 
-    def chat_fn(
-        message,
-        history,
-        system_prompt,
-        tools_enabled,
-        max_tokens,
-        temperature,
-        top_p,
-        show_thinking,
-        max_tool_steps,
-    ):
-        yield from agent.stream(
-            prompt=message,
-            history=history,
-            system_prompt=system_prompt,
-            tools_enabled=bool(tools_enabled),
-            max_tokens=int(max_tokens),
-            temperature=float(temperature),
-            top_p=float(top_p),
-            show_thinking=bool(show_thinking),
-            max_tool_steps=int(max_tool_steps),
-        )
 
-    chat_kwargs = {
-        "fn": chat_fn,
-        "title": f"{agent.config['tier']} — {agent.model_name}",
-        "description": (
-            f"Backend: `{agent.config['backend']}` | Context: `{agent.config['context_len']}` | "
-            "Colab/Web, GitHub Memory (`memory_*`), agent-stack Skills (`read_skill`, `sync_agent_stack`), "
-            "and MCPs (`mcp_list_servers`, `mcp_list_tools`, `mcp_call`)"
-        ),
-        "additional_inputs": [
-            gr.Textbox(value=DEFAULT_SYSTEM_PROMPT, label="System Prompt", lines=3),
-            gr.Checkbox(value=True, label="Enable Tools"),
-            gr.Slider(minimum=256, maximum=8192, value=2048, step=256, label="Max Tokens"),
-            gr.Slider(minimum=0.0, maximum=1.2, value=default_temp, step=0.05, label="Temperature"),
-            gr.Slider(minimum=0.1, maximum=1.0, value=default_top_p, step=0.05, label="Top P"),
-            gr.Checkbox(value=True, label="Show Thinking Tokens"),
-            gr.Slider(minimum=1, maximum=12, value=6, step=1, label="Max Tool Steps"),
+def build_status_payload(harness: CodingHarness) -> dict[str, Any]:
+    return {
+        "tier": harness.agent.config.get("tier", "custom"),
+        "model": harness.agent.model_name,
+        "backend": harness.agent.config.get("backend", "openai"),
+        "context_len": int(harness.agent.config.get("context_len", 32768)),
+        "est_tokens": harness.estimated_context_tokens(),
+        "mode": harness.mode,
+        "workdir": str(harness.workdir),
+        "history_len": len(harness.history),
+        "edits_count": len(harness.edit_history),
+        "todos": get_session_todos(),
+        "agent_stack_sha": AGENT_STACK_CONFIG.last_remote_sha[:8],
+        "skills": _list_skill_names(),
+        "mcp_servers": [
+            {"name": n, "status": e.status, "transport": e.transport}
+            for n, e in MCP_HUB.servers.items()
         ],
-        "examples": [
-            [
-                "Inspect my current Colab directory, GPU specs, and PyTorch/CUDA versions using tools.",
-                DEFAULT_SYSTEM_PROMPT,
-                True,
-                2048,
-                default_temp,
-                default_top_p,
-                True,
-                6,
-            ],
-            [
-                "Write `/tmp/fib_fast.py` with a fast doubling Fibonacci function + pytest tests, then run pytest on it.",
-                DEFAULT_SYSTEM_PROMPT,
-                True,
-                2048,
-                default_temp,
-                default_top_p,
-                True,
-                6,
-            ],
-            [
-                "Search the web for latest Thinking Machines Inkling-2-Mini benchmarks and summarize them.",
-                DEFAULT_SYSTEM_PROMPT,
-                True,
-                2048,
-                default_temp,
-                default_top_p,
-                False,
-                6,
-            ],
-        ],
+        "default_temp": float(harness.agent.config.get("default_temp", 0.6)),
+        "default_top_p": float(harness.agent.config.get("default_top_p", 1.0)),
     }
 
-    if "type" in inspect.signature(gr.ChatInterface.__init__).parameters:
-        chat_kwargs["type"] = "messages"
 
-    return gr.ChatInterface(**chat_kwargs)
+def create_web_server(
+    agent: ToolAgent,
+    harness: CodingHarness | None = None,
+    host: str = "127.0.0.1",
+    port: int = 7860,
+    quiet: bool = True,
+) -> ThreadingHTTPServer:
+    """Create a threaded stdlib HTTP + SSE server backing the custom workbench UI."""
+    active_harness = harness or CodingHarness(agent=agent, mode="auto")
+    pending_approvals: dict[str, tuple[threading.Event, list[str]]] = {}
+    approval_lock = threading.Lock()
+    html_bytes = _HTML_PATH.read_bytes()
+
+    class WorkbenchHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            if not quiet:
+                super().log_message(format, *args)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            return json.loads(raw.decode("utf-8"))
+
+        def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, status: int, data: dict[str, Any]) -> None:
+            self._send_bytes(
+                status,
+                "application/json; charset=utf-8",
+                json.dumps(data, ensure_ascii=False).encode("utf-8"),
+            )
+
+        def do_GET(self) -> None:
+            path = urlparse(self.path).path
+            if path == "/":
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+            elif path == "/api/status":
+                self._send_json(HTTPStatus.OK, build_status_payload(active_harness))
+            else:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
+
+        def do_POST(self) -> None:
+            path = urlparse(self.path).path
+            try:
+                req = self._read_json()
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            if path == "/api/command":
+                cmd = str(req.get("command", ""))
+                should_exit, output = active_harness.handle_command(cmd)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "exit": should_exit,
+                        "output": output,
+                        "status": build_status_payload(active_harness),
+                    },
+                )
+                return
+
+            if path == "/api/approve":
+                req_id = str(req.get("id", ""))
+                decision = str(req.get("decision", "n")).strip().lower() or "n"
+                with approval_lock:
+                    pair = pending_approvals.get(req_id)
+                if pair is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Approval expired."})
+                    return
+                ev, box = pair
+                box.append(decision)
+                ev.set()
+                self._send_json(HTTPStatus.OK, {"ok": True})
+                return
+
+            if path == "/api/chat":
+                self._handle_chat_sse(req)
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
+
+        def _handle_chat_sse(self, req: dict[str, Any]) -> None:
+            out_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+            def _web_approval(fn_name: str, raw_args: str) -> str:
+                req_id = uuid.uuid4().hex[:10]
+                ev = threading.Event()
+                box: list[str] = []
+                with approval_lock:
+                    pending_approvals[req_id] = (ev, box)
+                out_q.put(
+                    {
+                        "type": "approval",
+                        "id": req_id,
+                        "tool": fn_name,
+                        "args": raw_args[:400],
+                    }
+                )
+                try:
+                    if ev.wait(timeout=120):
+                        return box[0] if box else "n"
+                    return "n"
+                finally:
+                    with approval_lock:
+                        pending_approvals.pop(req_id, None)
+
+            def _worker() -> None:
+                orig_cb = active_harness.approval_cb
+                active_harness.approval_cb = _web_approval
+                try:
+                    for text in active_harness.stream_turn(
+                        user_input=str(req.get("message", "")),
+                        system_prompt=str(req.get("system_prompt") or DEFAULT_SYSTEM_PROMPT),
+                        tools_enabled=bool(req.get("tools_enabled", True)),
+                        max_tokens=int(req.get("max_tokens", 2048)),
+                        temperature=req.get("temperature"),
+                        top_p=req.get("top_p"),
+                        show_thinking=bool(req.get("show_thinking", True)),
+                        max_tool_steps=int(req.get("max_tool_steps", 8)),
+                    ):
+                        out_q.put({"type": "chunk", "text": text})
+                    out_q.put({"type": "done"})
+                except Exception as exc:
+                    out_q.put({"type": "error", "error": str(exc)})
+                finally:
+                    active_harness.approval_cb = orig_cb
+                    out_q.put(None)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+
+            try:
+                while True:
+                    item = out_q.get()
+                    if item is None:
+                        break
+                    frame = f"data: {json.dumps(item, ensure_ascii=False)}\n\n".encode("utf-8")
+                    self.wfile.write(frame)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+    server = ThreadingHTTPServer((host, port), WorkbenchHandler)
+    server.daemon_threads = True
+    return server
 
 
-def launch_ui(agent: ToolAgent, share: bool = True, debug: bool = False) -> None:
-    """Launch the interactive Gradio UI."""
-    demo = build_gradio_demo(agent)
-    demo.queue().launch(share=share, debug=debug)
+def _find_free_port(preferred: int = 7860) -> int:
+    for port in range(preferred, preferred + 20):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(("127.0.0.1", port)) != 0:
+                return port
+    return preferred
+
+
+def _start_cloudflared_tunnel(port: int, timeout_s: float = 15.0) -> tuple[subprocess.Popen | None, str | None]:
+    """Optional public HTTPS quick tunnel via cloudflared."""
+    bin_path = shutil.which("cloudflared") or str(Path.home() / ".local" / "bin" / "cloudflared")
+    if not Path(bin_path).exists():
+        try:
+            Path(bin_path).parent.mkdir(parents=True, exist_ok=True)
+            url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+            subprocess.run(["curl", "-fsSL", url, "-o", bin_path], check=True, timeout=30)
+            os.chmod(bin_path, 0o755)
+        except Exception:
+            return None, None
+
+    proc = subprocess.Popen(
+        [bin_path, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    t0 = time.perf_counter()
+    url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com")
+    while time.perf_counter() - t0 < timeout_s:
+        if proc.poll() is not None:
+            return None, None
+        line = proc.stdout.readline() if proc.stdout else ""
+        m = url_re.search(line)
+        if m:
+            return proc, m.group(0)
+    return proc, None
+
+
+def stop_ui() -> None:
+    """Stop active custom web server and optional tunnel."""
+    srv = _ACTIVE_WEB.get("server")
+    if srv is not None:
+        srv.shutdown()
+        srv.server_close()
+        _ACTIVE_WEB["server"] = None
+    tun = _ACTIVE_WEB.get("tunnel")
+    if tun is not None and tun.poll() is None:
+        tun.terminate()
+        _ACTIVE_WEB["tunnel"] = None
+
+
+def launch_ui(
+    agent: ToolAgent,
+    harness: CodingHarness | None = None,
+    share: bool = True,
+    debug: bool = False,
+    port: int = 7860,
+    block: bool = True,
+) -> dict[str, Any]:
+    """Launch the custom Fast/SSE Web Workbench UI and expose it on Colab or localhost."""
+    stop_ui()
+    listen_port = _find_free_port(port)
+    server = create_web_server(agent=agent, harness=harness, host="127.0.0.1", port=listen_port, quiet=not debug)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    _ACTIVE_WEB["server"] = server
+    _ACTIVE_WEB["thread"] = thread
+
+    local_url = f"http://127.0.0.1:{listen_port}"
+    colab_proxy_url = None
+    public_url = None
+
+    if "google.colab" in sys.modules:
+        try:
+            from google.colab import output  # type: ignore
+
+            colab_proxy_url = output.eval_js(f"google.colab.kernel.proxyPort({listen_port})")
+        except Exception:
+            colab_proxy_url = None
+
+    if share:
+        tun_proc, public_url = _start_cloudflared_tunnel(listen_port)
+        _ACTIVE_WEB["tunnel"] = tun_proc
+
+    print(f"\nCustom Workbench URL (local) : {local_url}")
+    if colab_proxy_url:
+        print(f"Colab Proxy URL              : {colab_proxy_url}")
+    if public_url:
+        print(f"Public Cloudflared URL       : {public_url}")
+
+    if "google.colab" in sys.modules:
+        try:
+            from IPython.display import HTML, display
+
+            target_url = public_url or colab_proxy_url or local_url
+            display(
+                HTML(
+                    f'<p><strong>Inkling Workbench Ready:</strong> '
+                    f'<a href="{target_url}" target="_blank">{target_url}</a></p>'
+                )
+            )
+        except Exception:
+            pass
+
+    if block:
+        print("Workbench running. Interrupt the Colab cell (Stop) to shut down.")
+        try:
+            while thread.is_alive():
+                time.sleep(1.0)
+        except KeyboardInterrupt:
+            stop_ui()
+
+    return {
+        "port": listen_port,
+        "local_url": local_url,
+        "colab_proxy_url": colab_proxy_url,
+        "public_url": public_url,
+    }

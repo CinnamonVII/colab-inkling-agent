@@ -1,0 +1,491 @@
+"""Claude Code / Codex / Antigravity-style coding harness and interactive CLI."""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+import requests
+
+from .agent import DEFAULT_SYSTEM_PROMPT, ToolAgent, extract_text, normalize_history
+from .agent_stack import (
+    AGENT_STACK_CONFIG,
+    configure_agent_stack,
+    sync_agent_stack,
+    tool_list_skills,
+)
+from .mcp_hub import tool_mcp_list_servers
+from .memory import memory_list
+from .tools import (
+    MUTATING_TOOLS,
+    execute_tool_call,
+    get_session_todos,
+    set_harness_hooks,
+    set_session_todos,
+)
+
+MAX_PROJECT_DOC_CHARS = 3500
+VALID_MODES = ("auto", "ask", "plan")
+
+HELP_TEXT = """Available harness commands:
+  /help                  Show this command reference
+  /mode [auto|ask|plan]  View or switch tool approval mode (`plan` = read-only)
+  /compact [focus]       Summarize older turns to free context window space
+  /diff                  Show unified diffs from this session (+ git status if in repo)
+  /undo                  Revert the most recent write_file / edit_file change
+  /todo                  Display the current task checklist
+  /status                Show model, context usage estimate, mode, skills & MCP count
+  /skills                List synced agent-stack skills
+  /mcp                   List synced agent-stack MCP servers
+  /memory                List persistent GitHub memory files
+  /sync                  Pull latest agent-stack updates immediately
+  /clear                 Reset conversation history and task checklist
+  /exit                  Exit the interactive CLI"""
+
+
+@dataclass
+class FileEditRecord:
+    path: Path
+    existed: bool
+    prev_text: str | None
+    new_text: str
+
+
+def estimate_tokens(messages: list[dict[str, Any]]) -> int:
+    """Fast character-based token estimate (~4 chars/token) for context budgeting."""
+    total_chars = sum(len(str(m.get("content", ""))) + 16 for m in messages)
+    return max(1, total_chars // 4)
+
+
+def load_project_instructions(workdir: str | Path | None = None) -> str:
+    """Auto-discover AGENTS.md / CLAUDE.md walking from `workdir` up to git root."""
+    cur = Path(workdir or Path.cwd()).resolve()
+    candidates: list[Path] = []
+    visited: list[Path] = []
+    for parent in [cur, *cur.parents]:
+        visited.append(parent)
+        if (parent / ".git").exists():
+            break
+    for folder in reversed(visited):
+        for fname in ("AGENTS.md", "CLAUDE.md"):
+            p = folder / fname
+            if p.is_file():
+                candidates.append(p)
+
+    if not candidates:
+        return ""
+
+    blocks: list[str] = []
+    remaining = MAX_PROJECT_DOC_CHARS
+    for p in candidates:
+        text = p.read_text(encoding="utf-8", errors="replace").strip()
+        if not text:
+            continue
+        snippet = text[:remaining]
+        blocks.append(f"### {p}\n{snippet}")
+        remaining -= len(snippet)
+        if remaining <= 120:
+            break
+    if not blocks:
+        return ""
+    return "[PROJECT INSTRUCTIONS (`AGENTS.md` / `CLAUDE.md`)]\n" + "\n\n".join(blocks)
+
+
+class CodingHarness:
+    """Stateful coding-agent session providing diffs, undo, compaction, approval gates, and slash commands."""
+
+    def __init__(
+        self,
+        agent: ToolAgent,
+        workdir: str | Path | None = None,
+        mode: str = "auto",
+        approval_cb: Callable[[str, str], bool | str] | None = None,
+        auto_compact_ratio: float = 0.75,
+    ) -> None:
+        if mode not in VALID_MODES:
+            raise ValueError(f"Unsupported mode '{mode}'. Choose from {VALID_MODES}.")
+        self.agent = agent
+        self.workdir = Path(workdir or Path.cwd()).resolve()
+        self.mode = mode
+        self.approval_cb = approval_cb
+        self.auto_compact_ratio = float(auto_compact_ratio)
+        self.history: list[dict[str, str]] = []
+        self.edit_history: list[FileEditRecord] = []
+        self.always_allowed_tools: set[str] = set()
+        self._preserve_compacted_history = False
+        set_session_todos([])
+        self.bind_hooks()
+
+    def bind_hooks(self) -> None:
+        set_harness_hooks(on_file_change=self._on_file_change)
+
+    def _on_file_change(self, path: Path, existed: bool, prev_text: str | None, new_text: str) -> None:
+        self.edit_history.append(
+            FileEditRecord(path=path, existed=existed, prev_text=prev_text, new_text=new_text)
+        )
+
+    def _guarded_execute(self, fn_name: str, raw_args: Any) -> str:
+        args_str = raw_args if isinstance(raw_args, str) else str(raw_args)
+        if fn_name in MUTATING_TOOLS:
+            if self.mode == "plan":
+                return (
+                    f"BLOCKED (plan mode): mutating tool `{fn_name}` is disabled. "
+                    "Inspect with read-only tools or present your plan and ask user to switch to `/mode auto`."
+                )
+            if self.mode == "ask" and fn_name not in self.always_allowed_tools:
+                if self.approval_cb is None:
+                    return (
+                        f"DENIED (ask mode): interactive confirmation required for `{fn_name}` "
+                        f"with args `{args_str[:200]}`."
+                    )
+                decision = self.approval_cb(fn_name, args_str)
+                if isinstance(decision, str):
+                    norm = decision.strip().lower()
+                    if norm in ("a", "always"):
+                        self.always_allowed_tools.add(fn_name)
+                    elif norm not in ("y", "yes", "true"):
+                        return f"DENIED by user before executing `{fn_name}`."
+                elif not decision:
+                    return f"DENIED by user before executing `{fn_name}`."
+
+        return execute_tool_call(fn_name, raw_args)
+
+    def _build_extra_system_context(self) -> str:
+        sections: list[str] = [
+            f"[WORKSPACE & HARNESS MODE]\nWorking directory: `{self.workdir}` | Mode: `{self.mode}`"
+        ]
+        if self.mode == "plan":
+            sections.append("Mode is `plan` (read-only). Mutating tools are disabled; produce a concrete plan.")
+        proj_docs = load_project_instructions(self.workdir)
+        if proj_docs:
+            sections.append(proj_docs)
+        todos = get_session_todos()
+        if todos:
+            markers = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+            sections.append(
+                "[ACTIVE TASK CHECKLIST]\n"
+                + "\n".join(f"{markers[t['status']]} {t['title']}" for t in todos)
+            )
+        return "\n\n".join(sections)
+
+    def estimated_context_tokens(self) -> int:
+        msgs = [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT + "\n" + self._build_extra_system_context()}]
+        msgs.extend(self.history)
+        return estimate_tokens(msgs)
+
+    def compact_history(self, focus: str = "") -> str:
+        """Summarize older turns via the active model while keeping the latest 2 turns verbatim."""
+        if len(self.history) <= 4:
+            return "Nothing to compact yet (4 or fewer messages in history)."
+
+        older = self.history[:-4]
+        recent = self.history[-4:]
+        convo_text = "\n\n".join(f"[{m['role'].upper()}]\n{m['content'][:2000]}" for m in older)
+        focus_note = f"\nFocus especially on: {focus}" if focus.strip() else ""
+        prompt = (
+            "Summarize this coding/agent conversation concisely so work can continue without losing context. "
+            "Preserve: key user goals, exact file paths/symbols changed, command/test outcomes, errors, and open next steps."
+            f"{focus_note}\n\n{convo_text[:18000]}"
+        )
+        summary_text = ""
+        try:
+            resp = self.agent.client.chat.completions.create(
+                model=self.agent.model_name,
+                messages=[
+                    {"role": "system", "content": "Produce a dense technical handoff summary."},
+                    {"role": "user", "content": prompt},
+                ],
+                max_tokens=768,
+                temperature=0.2,
+                stream=False,
+            )
+            summary_text = (resp.choices[0].message.content or "").strip()
+        except Exception:
+            summary_text = ""
+
+        if not summary_text:
+            lines = [f"- {m['role']}: {m['content'].splitlines()[0][:140]}" for m in older if m["content"].strip()]
+            summary_text = "\n".join(lines[:12]) or "(compacted prior conversation)"
+
+        before_tokens = self.estimated_context_tokens()
+        self.history = [
+            {"role": "assistant", "content": f"[COMPACTED SESSION SUMMARY]\n{summary_text}"},
+            *recent,
+        ]
+        self._preserve_compacted_history = True
+        after_tokens = self.estimated_context_tokens()
+        return f"Compacted {len(older)} older messages (~{before_tokens} -> ~{after_tokens} est. tokens)."
+
+    def format_diff(self) -> str:
+        """Show unified diffs for session file changes plus `git status --short` if inside a git repo."""
+        chunks: list[str] = []
+        if self.edit_history:
+            latest_by_path: dict[Path, list[FileEditRecord]] = {}
+            for rec in self.edit_history:
+                latest_by_path.setdefault(rec.path, []).append(rec)
+            for p, recs in latest_by_path.items():
+                first = recs[0]
+                last = recs[-1]
+                old_lines = (first.prev_text or "").splitlines(keepends=True)
+                new_lines = last.new_text.splitlines(keepends=True)
+                diff = "".join(
+                    difflib.unified_diff(
+                        old_lines,
+                        new_lines,
+                        fromfile=f"before/{p.name}" + (" (new file)" if not first.existed else ""),
+                        tofile=f"after/{p.name}",
+                        n=2,
+                    )
+                )
+                chunks.append(diff or f"--- {p}: no net diff ---")
+        else:
+            chunks.append("No file edits recorded in this harness session yet.")
+
+        git_check = subprocess.run(
+            ["git", "-C", str(self.workdir), "status", "--short"],
+            capture_output=True,
+            text=True,
+        )
+        if git_check.returncode == 0 and git_check.stdout.strip():
+            chunks.append(f"[git status --short]\n{git_check.stdout.strip()}")
+        return "\n\n".join(chunks)
+
+    def undo_last_edit(self) -> str:
+        """Revert the most recent write_file / edit_file change recorded in this session."""
+        if not self.edit_history:
+            return "Nothing to undo (no edits recorded in this session)."
+        rec = self.edit_history.pop()
+        if not rec.existed:
+            if rec.path.exists():
+                rec.path.unlink()
+            return f"Reverted: removed newly created file {rec.path}"
+        rec.path.write_text(rec.prev_text or "", encoding="utf-8")
+        return f"Reverted {rec.path} to its state prior to the last edit."
+
+    def format_status(self) -> str:
+        est = self.estimated_context_tokens()
+        ctx_limit = int(self.agent.config.get("context_len", 32768))
+        pct = min(100.0, (est / max(ctx_limit, 1)) * 100.0)
+        todos = get_session_todos()
+        return (
+            f"Tier: {self.agent.config.get('tier', 'custom')} | "
+            f"Model: {self.agent.model_name} | Backend: {self.agent.config.get('backend', 'openai')}\n"
+            f"Workdir: {self.workdir} | Mode: {self.mode} | History: {len(self.history)} msgs\n"
+            f"Context: ~{est} / {ctx_limit} tokens ({pct:.1f}%) | "
+            f"Session edits: {len(self.edit_history)} | Todos: {len(todos)}\n"
+            f"Agent-stack SHA: {AGENT_STACK_CONFIG.last_remote_sha[:8] or 'not synced'}"
+        )
+
+    def handle_command(self, line: str) -> tuple[bool, str]:
+        """Handle slash commands like /mode, /compact, /diff, /undo. Returns (is_exit, message)."""
+        stripped = line.strip()
+        parts = stripped.split(maxsplit=1)
+        cmd = parts[0].lower()
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd in ("/exit", "/quit"):
+            return True, "Exiting harness session."
+        if cmd == "/help":
+            return False, HELP_TEXT
+        if cmd == "/mode":
+            if not arg:
+                return False, f"Current mode: `{self.mode}` (options: {', '.join(VALID_MODES)})"
+            if arg not in VALID_MODES:
+                return False, f"Invalid mode `{arg}`. Choose from: {', '.join(VALID_MODES)}"
+            self.mode = arg
+            return False, f"Switched mode to `{self.mode}`."
+        if cmd == "/compact":
+            return False, self.compact_history(focus=arg)
+        if cmd == "/diff":
+            return False, self.format_diff()
+        if cmd == "/undo":
+            return False, self.undo_last_edit()
+        if cmd == "/todo":
+            todos = get_session_todos()
+            if not todos:
+                return False, "No tasks in checklist."
+            markers = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
+            return False, "\n".join(f"{markers[t['status']]} {t['title']}" for t in todos)
+        if cmd == "/status":
+            return False, self.format_status()
+        if cmd == "/skills":
+            return False, tool_list_skills()
+        if cmd == "/mcp":
+            return False, tool_mcp_list_servers()
+        if cmd == "/memory":
+            return False, memory_list()
+        if cmd == "/sync":
+            return False, sync_agent_stack(force=bool(arg == "force"), probe_mcp=True)
+        if cmd == "/clear":
+            self.history.clear()
+            self._preserve_compacted_history = False
+            set_session_todos([])
+            return False, "Cleared conversation history and active task checklist."
+        return False, f"Unknown command `{cmd}`. Type `/help` to list commands."
+
+    def stream_turn(
+        self,
+        user_input: Any,
+        history_override: Any = None,
+        system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+        tools_enabled: bool = True,
+        max_tokens: int = 2048,
+        temperature: float | None = None,
+        top_p: float | None = None,
+        show_thinking: bool = True,
+        max_tool_steps: int = 8,
+    ) -> Iterator[str]:
+        """Run one harness turn (slash command OR streamed agent loop with auto-compaction)."""
+        self.bind_hooks()
+        text_in = extract_text(user_input).strip()
+        if text_in.startswith("/"):
+            _, out = self.handle_command(text_in)
+            yield out
+            return
+
+        if history_override is not None and not self._preserve_compacted_history:
+            normalized = normalize_history(history_override)
+            # Clear stale session if UI was reset to empty
+            if not normalized:
+                self.history = []
+            else:
+                self.history = normalized
+
+        ctx_limit = int(self.agent.config.get("context_len", 32768))
+        prefix_notice = ""
+        if len(self.history) > 4 and self.estimated_context_tokens() >= int(ctx_limit * self.auto_compact_ratio):
+            compact_msg = self.compact_history()
+            prefix_notice = f"[Auto-Compact: {compact_msg}]\n\n"
+            yield prefix_notice
+
+        final_step_text = ""
+        for chunk_text in self.agent.stream(
+            prompt=text_in,
+            history=self.history,
+            system_prompt=system_prompt,
+            tools_enabled=tools_enabled,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            show_thinking=show_thinking,
+            max_tool_steps=max_tool_steps,
+            tool_executor=self._guarded_execute,
+            extra_system_context=self._build_extra_system_context(),
+        ):
+            final_step_text = chunk_text
+            yield prefix_notice + chunk_text
+
+        self.history.extend(
+            [
+                {"role": "user", "content": text_in},
+                {"role": "assistant", "content": final_step_text},
+            ]
+        )
+
+    def run_turn(self, user_input: str, **kwargs) -> str:
+        """Stream a turn incrementally to stdout and return the final text."""
+        t0 = time.perf_counter()
+        printed = 0
+        full_text = ""
+        for full_text in self.stream_turn(user_input, **kwargs):
+            delta = full_text[printed:]
+            if delta:
+                print(delta, end="", flush=True)
+                printed = len(full_text)
+        print(f"\n\n--- Completed in {time.perf_counter() - t0:.1f}s ---")
+        return full_text
+
+
+def _terminal_approval(fn_name: str, raw_args: str) -> str:
+    preview = raw_args if len(raw_args) <= 240 else raw_args[:240] + "..."
+    print(f"\n[Approval Required] `{fn_name}` args: {preview}")
+    return input("Allow? [y]es / [n]o / [a]lways for this tool: ").strip().lower()
+
+
+def run_cli(
+    agent: ToolAgent,
+    workdir: str | Path | None = None,
+    mode: str = "auto",
+    prompt: str | None = None,
+) -> CodingHarness:
+    """Launch the interactive terminal coding-agent CLI (or execute a single -p prompt)."""
+    harness = CodingHarness(
+        agent=agent,
+        workdir=workdir,
+        mode=mode,
+        approval_cb=_terminal_approval,
+    )
+    if prompt is not None:
+        harness.run_turn(prompt)
+        return harness
+
+    print(f"Inkling Coding Harness | {agent.model_name} | mode={harness.mode}")
+    print("Type a coding task or `/help` for commands (`/mode`, `/compact`, `/diff`, `/undo`, `/exit`).\n")
+
+    while True:
+        try:
+            user_line = input(f"\n[{harness.mode}] > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nExiting.")
+            break
+        if not user_line:
+            continue
+        if user_line.startswith("/"):
+            should_exit, msg = harness.handle_command(user_line)
+            print(msg)
+            if should_exit:
+                break
+            continue
+        harness.run_turn(user_line)
+    return harness
+
+
+def _discover_served_model(base_url: str, fallback: str = "local-model") -> str:
+    try:
+        resp = requests.get(f"{base_url.rstrip('/')}/models", timeout=5)
+        resp.raise_for_status()
+        data = resp.json().get("data", [])
+        if data:
+            return data[0]["id"]
+    except Exception:
+        pass
+    return fallback
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Interactive coding-agent harness CLI for local OpenAI server.")
+    parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1", help="OpenAI-compatible server base URL.")
+    parser.add_argument("--model", default="", help="Model ID (auto-detected from /v1/models if omitted).")
+    parser.add_argument("--workdir", default=".", help="Workspace directory.")
+    parser.add_argument("--mode", default="auto", choices=list(VALID_MODES), help="Tool approval mode.")
+    parser.add_argument("--context-len", type=int, default=32768, help="Server context window for compaction math.")
+    parser.add_argument("--temp", type=float, default=0.6, help="Sampling temperature.")
+    parser.add_argument("--top-p", type=float, default=1.0, help="Top-p sampling.")
+    parser.add_argument("--sync-stack", action="store_true", help="Sync CinnamonVII/agent-stack before starting.")
+    parser.add_argument("-p", "--prompt", default=None, help="Run one prompt non-interactively and exit.")
+    args = parser.parse_args()
+
+    if args.sync_stack:
+        configure_agent_stack()
+        print(sync_agent_stack(force=False, probe_mcp=True))
+
+    model_name = args.model or _discover_served_model(args.base_url)
+    cfg = {
+        "tier": "CLI",
+        "backend": "openai",
+        "api_base_url": args.base_url,
+        "context_len": int(args.context_len),
+        "default_temp": float(args.temp),
+        "default_top_p": float(args.top_p),
+    }
+    agent = ToolAgent(config=cfg, model_name=model_name)
+    run_cli(agent=agent, workdir=args.workdir, mode=args.mode, prompt=args.prompt)
+
+
+if __name__ == "__main__":
+    main()

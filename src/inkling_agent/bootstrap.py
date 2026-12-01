@@ -8,6 +8,7 @@ from pathlib import Path
 from .agent import ToolAgent
 from .agent_stack import DEFAULT_AGENT_STACK_URL, configure_agent_stack, sync_agent_stack
 from .config import DEFAULT_A100_40_MODEL, detect_gpu_and_tier
+from .harness import CodingHarness, run_cli
 from .memory import configure_memory
 from .server import ensure_backend_installed, start_server
 from .ui import launch_ui
@@ -68,10 +69,11 @@ def bootstrap_setup(
     ensure_backend_installed(config)
     served_model = start_server(config)
     agent = ToolAgent(config=config, model_name=served_model)
+    agent.harness = CodingHarness(agent=agent, mode="auto")
 
     if run_smoke_test:
         print("\n=== Tool-Calling Smoke Test ===")
-        agent.ask(
+        agent.harness.run_turn(
             "Use run_python to print sys.version and torch.cuda.get_device_name(0), then reply with one sentence confirming tools work.",
             tools_enabled=True,
             max_tokens=1024,
@@ -87,7 +89,8 @@ def run_all(
     a100_80_backend: str = "vllm",
     context_len_override: int = 0,
     run_smoke_test: bool = True,
-    launch_gradio: bool = True,
+    launch_web_ui: bool = True,
+    launch_cli: bool = False,
     share: bool = True,
     repo_dir: str | Path | None = None,
     branch: str = "main",
@@ -118,8 +121,10 @@ def run_all(
         auto_check_agent_stack=auto_check_agent_stack,
         sync_interval_s=sync_interval_s,
     )
-    if launch_gradio:
-        launch_ui(agent, share=share, debug=False)
+    if launch_cli:
+        run_cli(agent=agent)
+    elif launch_web_ui:
+        launch_ui(agent, harness=agent.harness, share=share, debug=False)
     return agent
 
 
@@ -140,7 +145,7 @@ def main() -> None:
         a100_80_backend=args.a100_80_backend,
         context_len_override=args.context_len,
         run_smoke_test=not args.no_smoke_test,
-        launch_gradio=not args.no_ui,
+        launch_web_ui=not args.no_ui,
         share=not args.no_share,
     )
 
