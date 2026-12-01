@@ -272,7 +272,7 @@
     }
 
     .msg {
-      max-width: 880px;
+      max-width: 960px;
       width: 100%;
       margin: 0 auto;
       padding: 16px;
@@ -302,7 +302,7 @@
     .thinking-block,
     .tool-result-block {
       background: var(--shade-0);
-      padding: 10px 12px;
+      padding: 12px 14px;
     }
 
     .thinking-block summary,
@@ -310,13 +310,17 @@
       font-size: var(--size-label);
       font-weight: 700;
       color: var(--ink-dim);
+      cursor: pointer;
+      user-select: none;
     }
 
     .thinking-scroll {
-      margin: 8px 0 0 0;
-      max-height: 220px;
+      margin: 10px 0 0 0;
+      min-height: 96px;
+      max-height: 520px;
       overflow-y: auto;
       font-size: var(--size-body);
+      line-height: 1.55;
       color: var(--ink-dim);
       white-space: pre-wrap;
       overflow-wrap: anywhere;
@@ -454,12 +458,22 @@
 
     .composer-wrap {
       background: var(--shade-1);
-      padding: 14px 20px 16px;
+      padding: 12px 20px 16px;
       flex-shrink: 0;
     }
 
+    .activity-bar {
+      max-width: 960px;
+      margin: 0 auto 8px;
+      padding: 6px 10px;
+      background: var(--shade-0);
+      color: var(--ink-dim);
+      font-size: var(--size-label);
+      font-weight: 700;
+    }
+
     .composer {
-      max-width: 880px;
+      max-width: 960px;
       margin: 0 auto;
       display: flex;
       gap: 8px;
@@ -589,6 +603,7 @@
       <div id="approvalMount"></div>
 
       <footer class="composer-wrap">
+        <div class="activity-bar" id="activityStatus" aria-live="polite">Status: Ready</div>
         <div id="imageStrip" class="hints" style="margin-bottom:8px;display:none;"></div>
         <div class="composer">
           <input type="file" id="imageInput" accept="image/*" multiple class="sr-only" aria-label="Upload image files" />
@@ -875,70 +890,137 @@
       return blocks;
     }
 
+    function setActivityStatus(text) {
+      const el = document.getElementById("activityStatus");
+      if (el) el.textContent = `Status: ${text}`;
+    }
+
+    function deriveActivityReport(blocks) {
+      if (!blocks || !blocks.length) return "Waiting for model response...";
+      const last = blocks[blocks.length - 1];
+      if (last.kind === "thinking") {
+        return last.closed
+          ? "Finished thinking, preparing next step..."
+          : `Thinking (${last.content.length} chars)...`;
+      }
+      if (last.kind === "tool_call") {
+        return `Running tool: ${last.name}...`;
+      }
+      if (last.kind === "tool_result") {
+        let lastTool = "tool";
+        for (let i = blocks.length - 2; i >= 0; i--) {
+          if (blocks[i].kind === "tool_call") {
+            lastTool = blocks[i].name;
+            break;
+          }
+        }
+        return `Processed output from ${lastTool}, resuming model...`;
+      }
+      return "Writing response...";
+    }
+
     function renderStackedBlocks(container, rawText) {
-      const priorStates = container._blockOpenStates || {};
       const blocks = parseAgentBlocks(rawText);
-      const nextStates = {};
-      container.innerHTML = "";
+
+      while (container.children.length > blocks.length) {
+        container.removeChild(container.lastChild);
+      }
 
       blocks.forEach((blk, idx) => {
-        if (blk.kind === "thinking") {
-          const details = document.createElement("details");
-          details.className = "thinking-block";
-          const isOpen = (idx in priorStates) ? priorStates[idx] : !blk.closed;
-          details.open = isOpen;
-          nextStates[idx] = isOpen;
-          details.addEventListener("toggle", () => {
-            priorStates[idx] = details.open;
-            container._blockOpenStates = priorStates;
-          });
+        let node = container.children[idx];
 
-          const summary = document.createElement("summary");
+        if (blk.kind === "thinking") {
+          if (!node || node.dataset.kind !== "thinking") {
+            const details = document.createElement("details");
+            details.className = "thinking-block";
+            details.dataset.kind = "thinking";
+            details.dataset.wasClosed = blk.closed ? "1" : "0";
+            details.open = !blk.closed;
+
+            const summary = document.createElement("summary");
+            summary.addEventListener("click", () => {
+              details.dataset.userToggled = "1";
+            });
+            const pre = document.createElement("pre");
+            pre.className = "thinking-scroll";
+            details.appendChild(summary);
+            details.appendChild(pre);
+
+            if (node) container.replaceChild(details, node);
+            else container.appendChild(details);
+            node = details;
+          }
+
+          if (!node.dataset.userToggled && node.dataset.wasClosed === "0" && blk.closed) {
+            node.open = false;
+          }
+          node.dataset.wasClosed = blk.closed ? "1" : "0";
+
+          const summary = node.firstElementChild;
+          const pre = node.lastElementChild;
           const labelState = blk.closed ? "Thinking" : "Thinking (active)";
           summary.textContent = `${labelState}: ${blk.content.length} chars`;
-          const pre = document.createElement("pre");
-          pre.className = "thinking-scroll";
-          pre.textContent = blk.content;
-          details.appendChild(summary);
-          details.appendChild(pre);
-          container.appendChild(details);
-          if (!blk.closed) {
+          if (pre.textContent !== blk.content) {
+            pre.textContent = blk.content;
+          }
+          if (!blk.closed && node.open) {
             pre.scrollTop = pre.scrollHeight;
           }
         } else if (blk.kind === "tool_call") {
-          const div = document.createElement("div");
-          div.className = "tool-call-block";
-          div.textContent = `Tool: ${blk.name}(${blk.args})`;
-          container.appendChild(div);
+          const textVal = `Tool: ${blk.name}(${blk.args})`;
+          if (!node || node.dataset.kind !== "tool_call") {
+            node = document.createElement("div");
+            node.className = "tool-call-block";
+            node.dataset.kind = "tool_call";
+            if (container.children[idx]) container.replaceChild(node, container.children[idx]);
+            else container.appendChild(node);
+          }
+          if (node.textContent !== textVal) {
+            node.textContent = textVal;
+          }
         } else if (blk.kind === "tool_result") {
-          const details = document.createElement("details");
-          details.className = "tool-result-block";
-          const isOpen = (idx in priorStates) ? priorStates[idx] : false;
-          details.open = isOpen;
-          nextStates[idx] = isOpen;
-          details.addEventListener("toggle", () => {
-            priorStates[idx] = details.open;
-            container._blockOpenStates = priorStates;
-          });
+          if (!node || node.dataset.kind !== "tool_result") {
+            const details = document.createElement("details");
+            details.className = "tool-result-block";
+            details.dataset.kind = "tool_result";
+            details.open = false;
 
-          const summary = document.createElement("summary");
+            const summary = document.createElement("summary");
+            summary.addEventListener("click", () => {
+              details.dataset.userToggled = "1";
+            });
+            const pre = document.createElement("pre");
+            pre.className = "tool-result-pre";
+            details.appendChild(summary);
+            details.appendChild(pre);
+
+            if (node) container.replaceChild(details, node);
+            else container.appendChild(details);
+            node = details;
+          }
+          const summary = node.firstElementChild;
+          const pre = node.lastElementChild;
           const linesCount = blk.content ? blk.content.split("\n").length : 0;
           summary.textContent = `Tool output: ${linesCount} line(s)`;
-          const pre = document.createElement("pre");
-          pre.className = "tool-result-pre";
-          pre.textContent = blk.content;
-          details.appendChild(summary);
-          details.appendChild(pre);
-          container.appendChild(details);
+          if (pre.textContent !== blk.content) {
+            pre.textContent = blk.content;
+          }
         } else {
-          const div = document.createElement("div");
-          div.className = "answer-block";
-          div.innerHTML = formatInlineText(blk.content);
-          container.appendChild(div);
+          if (!node || node.dataset.kind !== "text") {
+            node = document.createElement("div");
+            node.className = "answer-block";
+            node.dataset.kind = "text";
+            if (container.children[idx]) container.replaceChild(node, container.children[idx]);
+            else container.appendChild(node);
+          }
+          if (node.dataset.raw !== blk.content) {
+            node.dataset.raw = blk.content;
+            node.innerHTML = formatInlineText(blk.content);
+          }
         }
       });
 
-      container._blockOpenStates = nextStates;
+      return blocks;
     }
 
     function appendMsg(role, initialText) {
@@ -1128,6 +1210,7 @@
       sendBtn.disabled = true;
       stopBtn.disabled = false;
       activeController = new AbortController();
+      setActivityStatus("Connecting to model...");
 
       try {
         const res = await fetch("/api/chat", {
@@ -1160,7 +1243,8 @@
               if (!line.startsWith("data: ")) continue;
               const payload = JSON.parse(line.slice(6));
               if (payload.type === "chunk") {
-                renderStackedBlocks(stack, payload.text);
+                const blocks = renderStackedBlocks(stack, payload.text);
+                setActivityStatus(deriveActivityReport(blocks));
                 if (typeof payload.est_tokens === "number") {
                   updateContextMeter(payload.est_tokens, payload.context_len || lastContextLen, lastEditsCount);
                 }
@@ -1170,9 +1254,13 @@
                 const feed = document.getElementById("feed");
                 feed.scrollTop = feed.scrollHeight;
               } else if (payload.type === "approval") {
+                setActivityStatus(`Waiting for approval: ${payload.tool}`);
                 showApproval(payload);
               } else if (payload.type === "error") {
+                setActivityStatus("Error during generation");
                 renderStackedBlocks(stack, `ERROR: ${payload.error}`);
+              } else if (payload.type === "done") {
+                setActivityStatus("Done");
               }
             }
           }
@@ -1181,12 +1269,14 @@
         if (err.name !== "AbortError") {
           renderStackedBlocks(stack, `ERROR: ${err.message}`);
         }
+        setActivityStatus(err.name === "AbortError" ? "Stopped by user" : "Error");
       } finally {
         document.getElementById("approvalMount").innerHTML = "";
         sendBtn.disabled = false;
         stopBtn.disabled = true;
         activeController = null;
         await refreshStatus();
+        setActivityStatus("Ready");
       }
     }
 
