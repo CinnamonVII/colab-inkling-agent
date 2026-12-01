@@ -21,11 +21,16 @@ RUN_SMOKE_TEST = True  # @param {type:"boolean"}
 LAUNCH_WEB_UI = True  # @param {type:"boolean"}
 LAUNCH_CLI = False  # @param {type:"boolean"}
 AUTO_SYNC_MEMORY = True  # @param {type:"boolean"}
+MEMORY_REPO_URL = ""  # @param {type:"string"}
 SYNC_AGENT_STACK = True  # @param {type:"boolean"}
 AUTO_UPDATE_AGENT_STACK = True  # @param {type:"boolean"}
 AGENT_STACK_URL = "https://github.com/CinnamonVII/agent-stack.git"  # @param {type:"string"}
 GITHUB_TOKEN = ""  # @param {type:"string"}
-# @markdown Optional: store a GitHub PAT in Colab Secrets as `GITHUB_TOKEN` (recommended instead of pasting above) if you want `memory_write` / `memory_sync` to push `memory/` back to GitHub or to authenticate the `github` MCP. (Syncing public `CinnamonVII/agent-stack` works without a token.)
+# @markdown Optional Colab Secrets (left sidebar key icon — never committed to git):
+# @markdown - `GITHUB_TOKEN`: GitHub PAT for private memory sync + `github` MCP
+# @markdown - `MEMORY_REPO_URL` (or `MEMORY_DIR` on Drive): private repo for living continuity (`profile.json`, `facts.json`, `journal.jsonl`, `telemetry.json`)
+# @markdown - `SSH_PRIVATE_KEY` + `SSH_HOSTS_JSON`: reach your PC (`deck`), Blender, and modding projects (supports `proxy_command` for Cloudflare Tunnel SSH)
+# @markdown - `DISCORD_BOT_TOKEN`: live Spade-Bot / Discord bridge | `JELLYFIN_URL` + `JELLYFIN_API_KEY`: Jellyfin library bridge
 
 repo_dir = Path("/content/colab-inkling-agent") if Path("/content").exists() else Path.cwd() / "colab-inkling-agent"
 
@@ -67,6 +72,7 @@ agent = run_all(
     branch=BRANCH,
     github_token=GITHUB_TOKEN or None,
     auto_sync_memory=AUTO_SYNC_MEMORY,
+    memory_repo_url=MEMORY_REPO_URL or None,
     sync_stack=SYNC_AGENT_STACK,
     agent_stack_url=AGENT_STACK_URL,
     auto_check_agent_stack=AUTO_UPDATE_AGENT_STACK,

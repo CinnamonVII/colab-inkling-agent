@@ -25,11 +25,15 @@ from .mcp_hub import tool_mcp_list_servers
 from .memory import (
     list_sessions,
     load_session,
+    memory_journal_add,
+    memory_journal_recent,
     memory_list,
+    memory_profile_get,
     memory_sync,
     save_session,
 )
 from .proc_ssh import BG_MANAGER, tool_ssh_hosts
+from .telemetry import tool_self_reflect
 from .tools import (
     MUTATING_TOOLS,
     execute_tool_call,
@@ -37,6 +41,7 @@ from .tools import (
     set_harness_hooks,
     set_session_todos,
 )
+from .world import tool_world_status
 
 MAX_PROJECT_DOC_CHARS = 3500
 VALID_MODES = ("auto", "ask", "plan")
@@ -49,6 +54,10 @@ HELP_TEXT = """Available harness commands:
   /undo                  Revert the most recent write_file / edit_file change
   /todo                  Display the current task checklist
   /status                Show model, context usage, live tok/s telemetry, mode, skills & MCP count
+  /world                 Show Private Memory, SSH reach, Discord, Jellyfin & visual preview readiness
+  /reflect [scope]       Show honest empirical scorecard of tools, skills, MCPs & unused overhead
+  /profile [section]     Display the living identity profile (`memory/profile.json`)
+  /journal [limit]       Show recent episodic session journal entries & open threads
   /sessions              List persisted sessions saved under `memory/sessions/`
   /save [id]             Save session transcript (append `sync` to push to GitHub)
   /resume [id|latest]    Restore a previously saved session + task checklist
@@ -276,6 +285,14 @@ class CodingHarness:
             *recent,
         ]
         self._preserve_compacted_history = True
+        try:
+            memory_journal_add(
+                summary=summary_text[:900],
+                session_id=self.session_id,
+                sync=False,
+            )
+        except Exception:
+            pass
         after_tokens = self.estimated_context_tokens()
         stats_hdr = f"{prefix}Compacted {len(older)} older messages (~{before_tokens} -> ~{after_tokens} est. tokens)."
         think_final = f"[Thinking]\n{thinking_buf}\n[/Thinking]\n\n" if (show_thinking and thinking_buf) else ""
@@ -398,6 +415,18 @@ class CodingHarness:
             return False, "\n".join(f"{markers[t['status']]} {t['title']}" for t in todos)
         if cmd == "/status":
             return False, self.format_status()
+        if cmd == "/world":
+            return False, tool_world_status()
+        if cmd == "/reflect":
+            return False, tool_self_reflect(scope=arg or "all")
+        if cmd == "/profile":
+            return False, memory_profile_get(section=arg)
+        if cmd == "/journal":
+            try:
+                lim = int(arg) if arg.strip() else 6
+            except ValueError:
+                lim = 6
+            return False, memory_journal_recent(limit=lim)
         if cmd == "/sessions":
             rows = list_sessions()
             if not rows:

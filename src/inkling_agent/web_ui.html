@@ -301,9 +301,25 @@
 
     .thinking-block,
     .tool-result-block,
-    .compact-block {
+    .compact-block,
+    .visual-block {
       background: var(--shade-0);
       padding: 12px 14px;
+    }
+
+    .visual-caption {
+      font-size: var(--size-label);
+      font-weight: 700;
+      color: var(--ink-dim);
+      margin-bottom: 8px;
+    }
+
+    .visual-img {
+      display: block;
+      max-width: 100%;
+      max-height: 480px;
+      height: auto;
+      background: var(--shade-1);
     }
 
     .thinking-block summary,
@@ -562,6 +578,8 @@
           <button type="button" onclick="runCommand('/eval quick')">/eval</button>
           <button type="button" onclick="runCommand('/bg')">/bg</button>
           <button type="button" onclick="runCommand('/ssh')">/ssh</button>
+          <button type="button" onclick="runCommand('/world')">/world</button>
+          <button type="button" onclick="runCommand('/reflect')">/reflect</button>
           <button type="button" onclick="runCommand('/sessions')">/sessions</button>
           <button type="button" onclick="runCommand('/resume latest')">/resume</button>
           <button type="button" onclick="runCommand('/clear')">/clear</button>
@@ -862,6 +880,9 @@
         cmpMatch.lastIndex = pos;
         const cmpHit = cmpMatch.exec(src);
         const sessionCmpIdx = src.indexOf("[COMPACTED SESSION SUMMARY]\n", pos);
+        const visMatch = /\[Visual Feedback: ([^\]]+)\]\((\/api\/artifact\/[A-Za-z0-9_-]+)\)/g;
+        visMatch.lastIndex = pos;
+        const visHit = visMatch.exec(src);
 
         const candidates = [];
         if (thinkStart !== -1) candidates.push({ idx: thinkStart, kind: "thinking" });
@@ -869,6 +890,7 @@
         if (resIdx !== -1) candidates.push({ idx: resIdx, kind: "tool_result" });
         if (cmpHit) candidates.push({ idx: cmpHit.index, kind: "compact", hit: cmpHit });
         if (sessionCmpIdx !== -1) candidates.push({ idx: sessionCmpIdx, kind: "session_compact" });
+        if (visHit) candidates.push({ idx: visHit.index, kind: "visual", hit: visHit });
 
         if (!candidates.length) {
           const tail = src.slice(pos).trim();
@@ -922,6 +944,9 @@
           const bodyStart = next.idx + "[COMPACTED SESSION SUMMARY]\n".length;
           blocks.push({ kind: "compact", header: "Compacted Session Summary", content: src.slice(bodyStart), closed: true });
           pos = src.length;
+        } else if (next.kind === "visual") {
+          blocks.push({ kind: "visual", label: next.hit[1], url: next.hit[2] });
+          pos = next.hit.index + next.hit[0].length;
         }
       }
 
@@ -946,6 +971,9 @@
         return last.content.length
           ? `Compacting context (${last.content.length} chars)...`
           : (last.header || "Compacting older messages...");
+      }
+      if (last.kind === "visual") {
+        return `Inspecting visual feedback: ${last.label}...`;
       }
       if (last.kind === "tool_call") {
         return `Running tool: ${last.name}...`;
@@ -1082,6 +1110,26 @@
           }
           if (!blk.closed && node.open) {
             body.scrollTop = body.scrollHeight;
+          }
+        } else if (blk.kind === "visual") {
+          if (!node || node.dataset.kind !== "visual" || node.dataset.url !== blk.url) {
+            const box = document.createElement("div");
+            box.className = "visual-block";
+            box.dataset.kind = "visual";
+            box.dataset.url = blk.url;
+            const cap = document.createElement("div");
+            cap.className = "visual-caption";
+            cap.textContent = blk.label || "Visual Feedback";
+            const img = document.createElement("img");
+            img.className = "visual-img";
+            img.src = blk.url;
+            img.alt = blk.label || "Visual Feedback";
+            img.loading = "lazy";
+            box.appendChild(cap);
+            box.appendChild(img);
+            if (node) container.replaceChild(box, node);
+            else container.appendChild(box);
+            node = box;
           }
         } else {
           if (!node || node.dataset.kind !== "text") {

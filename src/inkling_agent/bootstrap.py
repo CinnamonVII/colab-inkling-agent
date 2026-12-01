@@ -9,9 +9,10 @@ from .agent import ToolAgent
 from .agent_stack import DEFAULT_AGENT_STACK_URL, configure_agent_stack, sync_agent_stack
 from .config import DEFAULT_A100_40_MODEL, detect_gpu_and_tier
 from .harness import CodingHarness, run_cli
-from .memory import configure_memory
+from .memory import configure_memory, get_secret
 from .server import ensure_backend_installed, start_server
 from .ui import launch_ui
+from .world import get_world_readiness
 
 
 def bootstrap_setup(
@@ -24,6 +25,8 @@ def bootstrap_setup(
     branch: str = "main",
     github_token: str | None = None,
     auto_sync_memory: bool = True,
+    memory_repo_url: str | None = None,
+    memory_dir: str | Path | None = None,
     sync_stack: bool = True,
     agent_stack_url: str = DEFAULT_AGENT_STACK_URL,
     agent_stack_branch: str = "main",
@@ -32,15 +35,27 @@ def bootstrap_setup(
     sync_interval_s: int = 300,
 ) -> ToolAgent:
     """Configure memory + agent-stack sync, detect GPU, launch OpenAI server, and return ToolAgent."""
+    resolved_mem_repo = (memory_repo_url or "").strip() or get_secret(("MEMORY_REPO_URL", "INKLING_MEMORY_REPO"))
+    resolved_mem_dir = memory_dir or get_secret(("MEMORY_DIR", "INKLING_MEMORY_DIR"))
     mem_cfg = configure_memory(
         repo_dir=repo_dir,
         branch=branch,
         github_token=github_token,
         auto_sync=auto_sync_memory,
+        memory_repo_url=resolved_mem_repo,
+        memory_dir=resolved_mem_dir,
     )
+    store_tag = "PRIVATE" if mem_cfg.is_private_store else "REPO"
     print(
-        f"Memory Dir   : {mem_cfg.memory_dir} "
+        f"Memory Dir   : {mem_cfg.memory_dir} [{store_tag}] "
         f"(GitHub push auth: {'ready' if mem_cfg.github_token else 'local-only unless GITHUB_TOKEN set'})"
+    )
+    world = get_world_readiness()
+    print(
+        f"World Reach  : SSH={world['ssh']['hosts'] or 'none'} | "
+        f"Discord={'ready' if world['discord']['ready'] else 'unset'} | "
+        f"Jellyfin={'ready' if world['jellyfin']['ready'] else 'unset'} | "
+        f"WebPreview={'ready' if world['visual_feedback']['web_preview_ready'] else 'unset'}"
     )
 
     configure_agent_stack(
@@ -96,6 +111,8 @@ def run_all(
     branch: str = "main",
     github_token: str | None = None,
     auto_sync_memory: bool = True,
+    memory_repo_url: str | None = None,
+    memory_dir: str | Path | None = None,
     sync_stack: bool = True,
     agent_stack_url: str = DEFAULT_AGENT_STACK_URL,
     agent_stack_branch: str = "main",
@@ -114,6 +131,8 @@ def run_all(
         branch=branch,
         github_token=github_token,
         auto_sync_memory=auto_sync_memory,
+        memory_repo_url=memory_repo_url,
+        memory_dir=memory_dir,
         sync_stack=sync_stack,
         agent_stack_url=agent_stack_url,
         agent_stack_branch=agent_stack_branch,

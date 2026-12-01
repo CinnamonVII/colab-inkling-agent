@@ -810,6 +810,10 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         self.assertIn("compact-block", html)
         self.assertIn("Compacted Summary", html)
         self.assertIn("streamChatRequest", html)
+        self.assertIn("visual-block", html)
+        self.assertIn("Visual Feedback:", html)
+        self.assertIn("runCommand('/world')", html)
+        self.assertIn("runCommand('/reflect')", html)
         self.assertIn("<table>", html)
         self.assertIn("min-height: 0;", html)
         self.assertIn("display: block;", html)
@@ -831,6 +835,221 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         fake_cf.terminate.assert_called_once()
         self.assertEqual(url, "https://ok.lhr.life")
         self.assertIs(proc, fake_lhr)
+
+    def test_living_continuity_private_store_profile_facts_journal(self):
+        from inkling_agent.memory import (
+            MEMORY_CONFIG,
+            configure_memory,
+            load_memory_context,
+            memory_fact_set,
+            memory_journal_add,
+            memory_journal_recent,
+            memory_profile_get,
+            memory_profile_set,
+            memory_search,
+            memory_sync,
+        )
+
+        prev_repo = MEMORY_CONFIG.repo_dir
+        prev_custom = MEMORY_CONFIG.custom_memory_dir
+        prev_priv = MEMORY_CONFIG.is_private_store
+        prev_url = MEMORY_CONFIG.memory_repo_url
+        prev_sync = MEMORY_CONFIG.auto_sync
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                custom_dir = Path(tmp) / "private_drive_memory"
+                cfg = configure_memory(memory_dir=custom_dir, auto_sync=False)
+                self.assertTrue(cfg.is_private_store)
+                self.assertEqual(cfg.memory_dir, custom_dir.resolve())
+
+                self.assertIn("OK:", memory_profile_set("machines", "deck", "CachyOS workstation", sync=False))
+                self.assertIn("CachyOS", memory_profile_get("machines"))
+
+                self.assertIn("Recorded", memory_fact_set("spade_bot_lang", "Python", tags=["discord"], sync=False))
+                self.assertIn("Superseded", memory_fact_set("spade_bot_lang", "Python 3.12 + discord.py", tags=["discord"], sync=False))
+                facts_data = json.loads((custom_dir / "facts.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(facts_data["facts"]["spade_bot_lang"]["history"]), 1)
+
+                self.assertIn(
+                    "OK:",
+                    memory_journal_add(
+                        summary="Wired private memory and world reach bridges.",
+                        projects=["colab-inkling-agent", "Spade-Bot"],
+                        decisions=["Use private memory store"],
+                        open_threads=["Connect Cloudflare SSH to deck"],
+                        sync=False,
+                    ),
+                )
+                self.assertIn("Spade-Bot", memory_journal_recent(limit=3))
+
+                ctx = load_memory_context()
+                self.assertIn("PRIVATE", ctx)
+                self.assertIn("Living Identity Profile", ctx)
+                self.assertIn("Recent Session Continuity", ctx)
+                self.assertIn("Active open threads", ctx)
+                self.assertIn("Active Living Facts", ctx)
+
+                hit = memory_search("discord.py")
+                self.assertIn("facts.json", hit)
+                self.assertIn("direct disk/Drive persistence", memory_sync())
+        finally:
+            MEMORY_CONFIG.repo_dir = prev_repo
+            MEMORY_CONFIG.custom_memory_dir = prev_custom
+            MEMORY_CONFIG.is_private_store = prev_priv
+            MEMORY_CONFIG.memory_repo_url = prev_url
+            MEMORY_CONFIG.auto_sync = prev_sync
+
+    def test_world_reach_ssh_proxy_discord_jellyfin(self):
+        import os
+        from inkling_agent.proc_ssh import tool_ssh_hosts, tool_ssh_read_file
+        from inkling_agent.world import tool_discord_inspect, tool_discord_send, tool_jellyfin_query, tool_world_status
+
+        hosts_json = json.dumps(
+            {
+                "deck": {
+                    "host": "ssh.deck.example",
+                    "user": "deck",
+                    "port": 2222,
+                    "proxy_command": "cloudflared access ssh --hostname %h",
+                    "projects": {"spade_bot": "~/Spade-Bot", "blender": "~/Blender"},
+                }
+            }
+        )
+        env_patch = {
+            "SSH_HOSTS_JSON": hosts_json,
+            "SSH_PRIVATE_KEY": "-----BEGIN OPENSSH PRIVATE KEY-----\nTEST\n-----END OPENSSH PRIVATE KEY-----",
+            "DISCORD_BOT_TOKEN": "fake-bot-token",
+            "JELLYFIN_URL": "https://jf.example",
+            "JELLYFIN_API_KEY": "fake-jf-key",
+        }
+        with patch.dict(os.environ, env_patch, clear=False):
+            hosts_out = tool_ssh_hosts()
+            self.assertIn("ProxyCommand", hosts_out)
+            self.assertIn("spade_bot=~/Spade-Bot", hosts_out)
+
+            ws = tool_world_status()
+            self.assertIn("SSH Reach      : READY", ws)
+            self.assertIn("Discord Bridge : READY", ws)
+            self.assertIn("Jellyfin Bridge: READY", ws)
+
+            fake_proc = MagicMock(returncode=0, stdout="1: print('hi')\n", stderr="")
+            with patch("inkling_agent.proc_ssh.subprocess.run", return_value=fake_proc) as mrun:
+                rf = tool_ssh_read_file("deck", "~/Spade-Bot/bot.py", 1, 10)
+                self.assertIn("print('hi')", rf)
+                cmd_used = mrun.call_args[0][0]
+                self.assertIn("ProxyCommand=cloudflared access ssh --hostname %h", cmd_used)
+
+            mock_resp = MagicMock()
+            mock_resp.raise_for_status.return_value = None
+            mock_resp.json.return_value = {"username": "SpadeBot", "discriminator": "0", "id": "42"}
+            with patch("inkling_agent.world.requests.get", return_value=mock_resp):
+                self.assertIn("SpadeBot", tool_discord_inspect("me"))
+
+            mock_post = MagicMock()
+            mock_post.raise_for_status.return_value = None
+            mock_post.json.return_value = {"id": "999"}
+            with patch("inkling_agent.world.requests.post", return_value=mock_post):
+                self.assertIn("id=999", tool_discord_send("12345", "Hello from Colab"))
+
+            mock_jf = MagicMock()
+            mock_jf.raise_for_status.return_value = None
+            mock_jf.json.return_value = {"ServerName": "HomeJellyfin", "Version": "10.9.0", "OperatingSystem": "Linux", "Id": "jf1"}
+            with patch("inkling_agent.world.requests.get", return_value=mock_jf):
+                self.assertIn("HomeJellyfin", tool_jellyfin_query("status"))
+
+    def test_visual_feedback_artifact_endpoint_and_self_reflection(self):
+        import threading
+        import requests
+        from inkling_agent.agent import ToolAgent, stream_agent
+        from inkling_agent.feedback import queue_visual_feedback
+        from inkling_agent.harness import CodingHarness
+        from inkling_agent.memory import MEMORY_CONFIG, configure_memory
+        from inkling_agent.telemetry import load_self_knowledge_context, tool_self_log_lesson, tool_self_reflect
+        from inkling_agent.tools import execute_tool_call
+        from inkling_agent.ui import create_web_server
+
+        prev_repo = MEMORY_CONFIG.repo_dir
+        prev_custom = MEMORY_CONFIG.custom_memory_dir
+        prev_priv = MEMORY_CONFIG.is_private_store
+        prev_sync = MEMORY_CONFIG.auto_sync
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                configure_memory(repo_dir=tmp, auto_sync=False)
+                # 1x1 transparent PNG
+                png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+                data_url = f"data:image/png;base64,{png_b64}"
+                meta = queue_visual_feedback(data_url, label="Test Render")
+
+                # Verify artifact HTTP endpoint serves raw PNG bytes
+                cfg = {"tier": "L4", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+                agent = ToolAgent(cfg, "inkling-2", client=MagicMock())
+                harness = CodingHarness(agent=agent, mode="auto")
+                harness.auto_save_sessions = False
+                srv = create_web_server(agent, harness=harness, host="127.0.0.1", port=0, quiet=True)
+                port = srv.server_address[1]
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                try:
+                    r = requests.get(f"http://127.0.0.1:{port}{meta['url']}", timeout=5)
+                    self.assertEqual(r.status_code, 200)
+                    self.assertEqual(r.headers.get("Content-Type"), "image/png")
+                    self.assertTrue(r.content.startswith(b"\x89PNG"))
+
+                    st = requests.get(f"http://127.0.0.1:{port}/api/status", timeout=5).json()
+                    self.assertIn("world", st)
+                finally:
+                    srv.shutdown()
+                    srv.server_close()
+
+                # Verify empirical telemetry + self-reflection + slash commands
+                self.assertIn("2", execute_tool_call("run_python", {"code": "1 + 1"}))
+                self.assertTrue(execute_tool_call("read_file", {"path": "/nonexistent_xyz_999.txt"}).startswith("ERROR"))
+                self.assertIn("OK:", tool_self_log_lesson("visual", "Use web_preview after UI edits", "Verified layout", sync=False))
+
+                report = tool_self_reflect("all")
+                self.assertIn("run_python", report)
+                self.assertIn("read_file", report)
+                self.assertIn("Use web_preview after UI edits", report)
+
+                digest = load_self_knowledge_context()
+                self.assertIn("EMPIRICAL SELF-KNOWLEDGE", digest)
+                self.assertIn("run_python", digest)
+
+                _, world_cmd_out = harness.handle_command("/world")
+                self.assertIn("World Reach & Continuity Status", world_cmd_out)
+                _, reflect_cmd_out = harness.handle_command("/reflect")
+                self.assertIn("Honest Self-Knowledge", reflect_cmd_out)
+
+                # Verify stream_agent emits [Visual Feedback: ...](/api/artifact/...)
+                png_file = Path(tmp) / "frame.png"
+                import base64
+                png_file.write_bytes(base64.b64decode(png_b64))
+
+                tc_chunk = MagicMock()
+                tc_chunk.usage = None
+                tc_delta = MagicMock()
+                tc_delta.index = 0
+                tc_delta.id = "call_vis_1"
+                tc_delta.function = MagicMock()
+                tc_delta.function.name = "view_image"
+                tc_delta.function.arguments = json.dumps({"path": str(png_file)})
+                tc_chunk.choices = [MagicMock(finish_reason="tool_calls", delta=MagicMock(reasoning_content="", content="", tool_calls=[tc_delta]))]
+
+                final_chunk = MagicMock()
+                final_chunk.usage = None
+                final_chunk.choices = [MagicMock(finish_reason="stop", delta=MagicMock(reasoning_content="", content="I can see the rendered PNG.", tool_calls=[]))]
+
+                mock_client = MagicMock()
+                mock_client.chat.completions.create.side_effect = [iter([tc_chunk]), iter([final_chunk])]
+                chunks = list(stream_agent(mock_client, "inkling-2", "Inspect frame", include_memory=False))
+                joined = chunks[-1]
+                self.assertIn("[Visual Feedback: Image: frame.png](/api/artifact/", joined)
+                self.assertIn("I can see the rendered PNG.", joined)
+        finally:
+            MEMORY_CONFIG.repo_dir = prev_repo
+            MEMORY_CONFIG.custom_memory_dir = prev_custom
+            MEMORY_CONFIG.is_private_store = prev_priv
+            MEMORY_CONFIG.auto_sync = prev_sync
 
 
 if __name__ == "__main__":

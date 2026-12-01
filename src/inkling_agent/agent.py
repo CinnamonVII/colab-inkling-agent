@@ -10,19 +10,24 @@ from typing import Any, Callable, Iterator
 from openai import OpenAI
 
 from .agent_stack import load_skills_index_context, maybe_sync_agent_stack
+from .feedback import pop_pending_visuals
 from .mcp_hub import MCP_HUB
 from .memory import load_memory_context
+from .telemetry import load_self_knowledge_context
 from .tools import TOOL_SCHEMAS, encode_image_data_url, execute_tool_call, pop_pending_images
+from .world import load_world_context
 
 DEFAULT_SYSTEM_PROMPT = (
-    "You are an autonomous software engineering and reasoning agent.\n"
-    "Tools: read_file, edit_file (prefer for existing files), write_file, view_image, grep_search, glob_files, list_files, "
-    "code_outline, code_references, code_diagnostics, run_bash, run_python, bg_start/bg_status/bg_logs/bg_stop, "
-    "todo_write, web_search, fetch_url, memory_*, read_skill/list_skills/sync_agent_stack, mcp_*, ssh_*.\n"
+    "You are an autonomous software engineering and reasoning agent with living continuity, world reach, visual feedback, and empirical self-knowledge.\n"
+    "Tools: read_file, edit_file (prefer for existing files), write_file, view_image, web_preview, render_blender_preview, ssh_screenshot, "
+    "grep_search, glob_files, list_files, code_outline, code_references, code_diagnostics, run_bash, run_python, bg_*, todo_write, "
+    "web_search, fetch_url, memory_* (including memory_profile_*, memory_fact_set, memory_journal_*), "
+    "world_status, discord_inspect, discord_send, jellyfin_query, ssh_*, read_skill/list_skills/sync_agent_stack, mcp_*, self_reflect, self_log_lesson.\n"
     "Rules:\n"
-    "1. Inspect before editing (`code_outline` / `read_file` / `grep_search`). Use tools directly instead of narrating what you will do.\n"
-    "2. If a synced skill applies, call `read_skill(name)` first. Use `todo_write` on multi-step changes and verify with `code_diagnostics`/tests.\n"
-    "3. Use `bg_*` for servers/watchers and `ssh_*` for remote host commands. Base every claim strictly on observed tool outputs."
+    "1. Inspect before editing (`code_outline`/`read_file`/`grep_search`). Use tools directly instead of narrating what you will do.\n"
+    "2. After building UIs, charts, or Blender scenes, visually verify them with `web_preview`, `render_blender_preview`, or `view_image`.\n"
+    "3. Keep continuity alive via `memory_profile_set`/`memory_fact_set`/`memory_journal_add`, check real bridges with `world_status`, and audit what works with `self_reflect`/`self_log_lesson`.\n"
+    "4. Base every claim strictly on observed tool outputs."
 )
 
 _RAW_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -144,6 +149,8 @@ def stream_agent(
     if include_memory:
         for block in (
             load_memory_context(),
+            load_world_context(),
+            load_self_knowledge_context(),
             load_skills_index_context(),
             MCP_HUB.load_index_context(),
         ):
@@ -330,14 +337,19 @@ def stream_agent(
                 transcript_prefix += f"[Tool Result]\n```text\n{preview}\n```\n\n"
                 yield transcript_prefix
 
-            attached_imgs = pop_pending_images()
-            if attached_imgs:
+            attached_visuals = pop_pending_visuals()
+            if attached_visuals:
                 img_parts: list[dict[str, Any]] = [
-                    {"type": "text", "text": "Attached image(s) opened via view_image:"}
+                    {
+                        "type": "text",
+                        "text": "Visual feedback image(s) captured during the last tool round:",
+                    }
                 ]
-                for data_url in attached_imgs:
-                    img_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+                for item in attached_visuals:
+                    img_parts.append({"type": "image_url", "image_url": {"url": item["data_url"]}})
+                    transcript_prefix += f"[Visual Feedback: {item['label']}]({item['url']})\n\n"
                 messages.append({"role": "user", "content": img_parts})
+                yield transcript_prefix
 
         messages.append(
             {

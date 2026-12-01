@@ -193,7 +193,7 @@ def _parse_ssh_config_hosts() -> list[str]:
     return hosts
 
 
-def _resolve_host_alias(host: str, user: str = "", port: int = 22) -> tuple[str, int, str]:
+def _resolve_host_spec(host: str, user: str = "", port: int = 22) -> dict[str, Any]:
     raw_json = _get_secret(("SSH_HOSTS_JSON", "SSH_HOSTS"))
     if raw_json:
         try:
@@ -201,17 +201,62 @@ def _resolve_host_alias(host: str, user: str = "", port: int = 22) -> tuple[str,
             if isinstance(mapping, dict) and host in mapping:
                 spec = mapping[host]
                 if isinstance(spec, str):
-                    return spec, int(port), ""
+                    return {
+                        "target": spec,
+                        "port": int(port),
+                        "key_path": "",
+                        "proxy_command": "",
+                        "jump_host": "",
+                        "projects": {},
+                        "notes": "",
+                    }
                 if isinstance(spec, dict):
                     target = spec.get("host") or spec.get("hostname") or host
                     u = user or spec.get("user", "")
                     p = int(spec.get("port", port))
                     full = f"{u}@{target}" if u and "@" not in target else target
-                    return full, p, str(spec.get("key_path", ""))
+                    return {
+                        "target": full,
+                        "port": p,
+                        "key_path": str(spec.get("key_path", "")),
+                        "proxy_command": str(spec.get("proxy_command", "") or spec.get("proxy", "")),
+                        "jump_host": str(spec.get("jump_host", "") or spec.get("proxy_jump", "")),
+                        "projects": spec.get("projects") if isinstance(spec.get("projects"), dict) else {},
+                        "notes": str(spec.get("notes", "")),
+                    }
         except Exception:
             pass
     full = f"{user}@{host}" if user and "@" not in host else host
-    return full, int(port), ""
+    return {
+        "target": full,
+        "port": int(port),
+        "key_path": "",
+        "proxy_command": "",
+        "jump_host": "",
+        "projects": {},
+        "notes": "",
+    }
+
+
+def _resolve_host_alias(host: str, user: str = "", port: int = 22) -> tuple[str, int, str]:
+    spec = _resolve_host_spec(host, user=user, port=port)
+    return spec["target"], spec["port"], spec["key_path"]
+
+
+def list_configured_ssh_aliases() -> list[str]:
+    aliases: list[str] = []
+    raw_json = _get_secret(("SSH_HOSTS_JSON", "SSH_HOSTS"))
+    if raw_json:
+        try:
+            mapping = json.loads(raw_json)
+            if isinstance(mapping, dict):
+                aliases.extend(str(k) for k in mapping.keys())
+        except Exception:
+            pass
+    for alias in _parse_ssh_config_hosts():
+        if alias not in aliases:
+            aliases.append(alias)
+    return aliases
 
 
 def _with_ephemeral_ssh_key():
@@ -259,8 +304,22 @@ def tool_ssh_hosts() -> str:
             mapping = json.loads(raw_json)
             if isinstance(mapping, dict):
                 for alias, spec in mapping.items():
-                    desc = spec if isinstance(spec, str) else f"{spec.get('user', '')}@{spec.get('host', spec.get('hostname', ''))}:{spec.get('port', 22)}"
-                    rows.append(f"- {alias} (secret SSH_HOSTS_JSON): {desc}")
+                    if isinstance(spec, str):
+                        rows.append(f"- {alias} (secret SSH_HOSTS_JSON): {spec}")
+                    elif isinstance(spec, dict):
+                        desc = f"{spec.get('user', '')}@{spec.get('host', spec.get('hostname', ''))}:{spec.get('port', 22)}"
+                        extras: list[str] = []
+                        if spec.get("proxy_command") or spec.get("proxy"):
+                            extras.append("via ProxyCommand")
+                        if spec.get("jump_host") or spec.get("proxy_jump"):
+                            extras.append(f"via -J {spec.get('jump_host') or spec.get('proxy_jump')}")
+                        if spec.get("notes"):
+                            extras.append(str(spec["notes"]))
+                        if isinstance(spec.get("projects"), dict) and spec["projects"]:
+                            proj_str = ", ".join(f"{k}={v}" for k, v in spec["projects"].items())
+                            extras.append(f"projects: {proj_str}")
+                        suffix = f" ({'; '.join(extras)})" if extras else ""
+                        rows.append(f"- {alias} (secret SSH_HOSTS_JSON): {desc}{suffix}")
         except Exception as exc:
             rows.append(f"- ERROR parsing SSH_HOSTS_JSON: {exc}")
 
@@ -278,6 +337,19 @@ def tool_ssh_hosts() -> str:
     return f"SSH Auth: {auth_info}\nHosts:\n" + "\n".join(rows)
 
 
+def _append_ssh_transport_opts(cmd: list[str], spec: dict[str, Any], ctx: Any) -> None:
+    if ctx.known_hosts_file is not None:
+        cmd.extend(["-o", f"UserKnownHostsFile={ctx.known_hosts_file}"])
+    if spec.get("proxy_command"):
+        cmd.extend(["-o", f"ProxyCommand={spec['proxy_command']}"])
+    if spec.get("jump_host"):
+        cmd.extend(["-J", spec["jump_host"]])
+    if spec.get("key_path"):
+        cmd.extend(["-i", os.path.expanduser(spec["key_path"])])
+    elif ctx.key_file is not None:
+        cmd.extend(["-i", str(ctx.key_file)])
+
+
 def tool_ssh_exec(
     host: str,
     command: str,
@@ -287,7 +359,8 @@ def tool_ssh_exec(
     accept_new_host_key: bool = True,
 ) -> str:
     """Run a non-interactive shell command on a remote machine via OpenSSH (`ssh`)."""
-    target, resolved_port, explicit_key = _resolve_host_alias(host, user=user, port=port)
+    spec = _resolve_host_spec(host, user=user, port=port)
+    target, resolved_port = spec["target"], spec["port"]
     clamped_timeout = min(max(int(timeout), 5), 180)
 
     with _with_ephemeral_ssh_key() as ctx:
@@ -302,12 +375,7 @@ def tool_ssh_exec(
             "-p",
             str(resolved_port),
         ]
-        if ctx.known_hosts_file is not None:
-            cmd.extend(["-o", f"UserKnownHostsFile={ctx.known_hosts_file}"])
-        if explicit_key:
-            cmd.extend(["-i", os.path.expanduser(explicit_key)])
-        elif ctx.key_file is not None:
-            cmd.extend(["-i", str(ctx.key_file)])
+        _append_ssh_transport_opts(cmd, spec, ctx)
         cmd.extend([target, command])
 
         try:
@@ -326,6 +394,36 @@ def tool_ssh_exec(
             return f"ERROR running ssh: {exc}"
 
 
+def tool_ssh_read_file(
+    host: str,
+    remote_path: str,
+    start_line: int = 1,
+    end_line: int = 200,
+    port: int = 22,
+    user: str = "",
+) -> str:
+    """Read a numbered line range from a file on a remote SSH host (read-only)."""
+    s = max(1, int(start_line))
+    e = max(s, int(end_line))
+    quoted = shlex.quote(remote_path)
+    cmd = f"nl -ba {quoted} | sed -n '{s},{e}p'"
+    return tool_ssh_exec(host=host, command=cmd, port=port, user=user, timeout=30)
+
+
+def tool_ssh_list_dir(
+    host: str,
+    remote_path: str = ".",
+    max_entries: int = 120,
+    port: int = 22,
+    user: str = "",
+) -> str:
+    """List files inside a directory on a remote SSH host (read-only)."""
+    limit = min(max(int(max_entries), 1), 300)
+    quoted = shlex.quote(remote_path or ".")
+    cmd = f"ls -la {quoted} | head -n {limit + 2}"
+    return tool_ssh_exec(host=host, command=cmd, port=port, user=user, timeout=30)
+
+
 def tool_ssh_scp(
     local_path: str,
     remote_path: str,
@@ -338,7 +436,8 @@ def tool_ssh_scp(
     """Upload or download a file between Colab and a remote host via `scp`."""
     if direction not in ("upload", "download"):
         return "ERROR: `direction` must be 'upload' or 'download'."
-    target, resolved_port, explicit_key = _resolve_host_alias(host, user=user, port=port)
+    spec = _resolve_host_spec(host, user=user, port=port)
+    target, resolved_port = spec["target"], spec["port"]
     local_p = str(Path(local_path).expanduser())
     if direction == "upload" and not Path(local_p).exists():
         return f"ERROR: Local file not found for upload: {local_p}"
@@ -360,12 +459,7 @@ def tool_ssh_scp(
             "-P",
             str(resolved_port),
         ]
-        if ctx.known_hosts_file is not None:
-            cmd.extend(["-o", f"UserKnownHostsFile={ctx.known_hosts_file}"])
-        if explicit_key:
-            cmd.extend(["-i", os.path.expanduser(explicit_key)])
-        elif ctx.key_file is not None:
-            cmd.extend(["-i", str(ctx.key_file)])
+        _append_ssh_transport_opts(cmd, spec, ctx)
         cmd.extend([src, dst])
 
         try:

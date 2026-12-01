@@ -3,16 +3,15 @@
 from __future__ import annotations
 
 import ast
-import base64
 import contextlib
 import difflib
 import fnmatch
 import io
 import json
-import mimetypes
 import os
 import re
 import subprocess
+import time
 import traceback
 from pathlib import Path
 from typing import Any, Callable
@@ -23,8 +22,29 @@ from ddgs import DDGS
 
 from .agent_stack import tool_list_skills, tool_read_skill, tool_sync_agent_stack
 from .code_intel import tool_code_diagnostics, tool_code_outline, tool_code_references
+from .feedback import (
+    MAX_IMAGE_BYTES,
+    encode_image_data_url,
+    pop_pending_images,
+    pop_pending_visuals,
+    queue_visual_feedback,
+    tool_render_blender_preview,
+    tool_ssh_screenshot,
+    tool_web_preview,
+)
 from .mcp_hub import tool_mcp_call, tool_mcp_list_servers, tool_mcp_list_tools
-from .memory import memory_list, memory_read, memory_search, memory_sync, memory_write
+from .memory import (
+    memory_fact_set,
+    memory_journal_add,
+    memory_journal_recent,
+    memory_list,
+    memory_profile_get,
+    memory_profile_set,
+    memory_read,
+    memory_search,
+    memory_sync,
+    memory_write,
+)
 from .proc_ssh import (
     tool_bg_logs,
     tool_bg_start,
@@ -32,11 +52,14 @@ from .proc_ssh import (
     tool_bg_stop,
     tool_ssh_exec,
     tool_ssh_hosts,
+    tool_ssh_list_dir,
+    tool_ssh_read_file,
     tool_ssh_scp,
 )
+from .telemetry import record_tool_outcome, tool_self_log_lesson, tool_self_reflect
+from .world import tool_discord_inspect, tool_discord_send, tool_jellyfin_query, tool_world_status
 
 MAX_TOOL_OUTPUT_CHARS = 8000
-MAX_IMAGE_BYTES = 15 * 1024 * 1024
 TOOL_PYTHON_NS: dict[str, Any] = {"__name__": "__colab_tool__"}
 MUTATING_TOOLS = {
     "run_python",
@@ -45,58 +68,37 @@ MUTATING_TOOLS = {
     "edit_file",
     "memory_write",
     "memory_sync",
+    "memory_profile_set",
+    "memory_fact_set",
+    "memory_journal_add",
     "mcp_call",
     "bg_start",
     "bg_stop",
     "ssh_exec",
     "ssh_scp",
+    "discord_send",
+    "render_blender_preview",
+    "self_log_lesson",
 }
 
 _HARNESS_STATE: dict[str, Any] = {
     "on_file_change": None,  # Optional Callable[[Path, bool, str | None, str], None]
     "todos": [],
-    "pending_images": [],
 }
 
 
-def pop_pending_images() -> list[str]:
-    """Drain image data-URLs queued by `view_image` during the active tool round."""
-    imgs = list(_HARNESS_STATE["pending_images"])
-    _HARNESS_STATE["pending_images"].clear()
-    return imgs
-
-
-def encode_image_data_url(image_or_path: str) -> str:
-    """Convert an existing local image path into a base64 data URL (or return existing data URL)."""
-    raw = (image_or_path or "").strip()
-    if raw.startswith("data:image/"):
-        return raw
-    p = Path(raw).expanduser()
-    if not p.exists() or p.is_dir():
-        raise FileNotFoundError(f"Image file not found: {p}")
-    size = p.stat().st_size
-    if size > MAX_IMAGE_BYTES:
-        raise ValueError(f"Image exceeds 15 MB limit ({size} bytes): {p}")
-    mime, _ = mimetypes.guess_type(str(p))
-    if not mime or not mime.startswith("image/"):
-        ext_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
-        mime = ext_map.get(p.suffix.lower())
-    if not mime:
-        raise ValueError(f"Unsupported image extension '{p.suffix}' for {p}")
-    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-    return f"data:{mime};base64,{b64}"
-
-
 def tool_view_image(path: str) -> str:
-    """Attach a local image file to the next model step for multimodal inspection."""
+    """Attach a local image file to the next model step for multimodal inspection and UI display."""
     try:
-        data_url = encode_image_data_url(path)
+        meta = queue_visual_feedback(path, label=f"Image: {Path(path).name}")
     except Exception as exc:
         return f"ERROR loading image: {exc}"
-    _HARNESS_STATE["pending_images"].append(data_url)
     p = Path(path).expanduser()
-    size = p.stat().st_size if p.exists() else len(data_url)
-    return f"OK: Attached image `{path}` ({size} bytes) for visual inspection on the next step."
+    size = p.stat().st_size if p.exists() else len(meta["data_url"])
+    return (
+        f"OK: Attached image `{path}` ({size} bytes, artifact={meta['url']}) "
+        "for visual inspection on the next step."
+    )
 
 
 def set_harness_hooks(on_file_change: Callable[[Path, bool, str | None, str], None] | None = None) -> None:
@@ -435,6 +437,9 @@ TOOL_DISPATCH = {
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
     "view_image": tool_view_image,
+    "web_preview": tool_web_preview,
+    "render_blender_preview": tool_render_blender_preview,
+    "ssh_screenshot": tool_ssh_screenshot,
     "grep_search": tool_grep_search,
     "glob_files": tool_glob_files,
     "list_files": tool_list_files,
@@ -449,6 +454,15 @@ TOOL_DISPATCH = {
     "memory_search": memory_search,
     "memory_list": memory_list,
     "memory_sync": memory_sync,
+    "memory_profile_get": memory_profile_get,
+    "memory_profile_set": memory_profile_set,
+    "memory_fact_set": memory_fact_set,
+    "memory_journal_add": memory_journal_add,
+    "memory_journal_recent": memory_journal_recent,
+    "world_status": tool_world_status,
+    "discord_inspect": tool_discord_inspect,
+    "discord_send": tool_discord_send,
+    "jellyfin_query": tool_jellyfin_query,
     "sync_agent_stack": tool_sync_agent_stack,
     "list_skills": tool_list_skills,
     "read_skill": tool_read_skill,
@@ -457,7 +471,11 @@ TOOL_DISPATCH = {
     "mcp_call": tool_mcp_call,
     "ssh_hosts": tool_ssh_hosts,
     "ssh_exec": tool_ssh_exec,
+    "ssh_read_file": tool_ssh_read_file,
+    "ssh_list_dir": tool_ssh_list_dir,
     "ssh_scp": tool_ssh_scp,
+    "self_reflect": tool_self_reflect,
+    "self_log_lesson": tool_self_log_lesson,
 }
 
 TOOL_SCHEMAS = [
@@ -931,14 +949,268 @@ TOOL_SCHEMAS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ssh_read_file",
+            "description": "Read a numbered line range from a file on a remote SSH host (read-only).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "SSH host alias (e.g. 'deck') or user@hostname."},
+                    "remote_path": {"type": "string", "description": "Path on the remote machine."},
+                    "start_line": {"type": "integer", "description": "1-based start line (default 1)."},
+                    "end_line": {"type": "integer", "description": "1-based end line (default 200)."},
+                },
+                "required": ["host", "remote_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ssh_list_dir",
+            "description": "List files and directories on a remote SSH host (read-only).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "SSH host alias or user@hostname."},
+                    "remote_path": {"type": "string", "description": "Remote directory path (default '.')."},
+                    "max_entries": {"type": "integer", "description": "Max entries to return (default 120)."},
+                },
+                "required": ["host"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_profile_get",
+            "description": "Read the structured living identity profile (`memory/profile.json`) describing user, machines, projects, and preferences.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "section": {"type": "string", "description": "Optional section name (omit for full profile)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_profile_set",
+            "description": "Update a key in the living identity profile (`memory/profile.json`) in place without duplicating stale entries.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "section": {"type": "string", "description": "Section name, e.g. 'user', 'machines', 'projects', 'preferences'."},
+                    "key": {"type": "string", "description": "Field key within the section."},
+                    "value": {"description": "String, object, or list value to store."},
+                    "sync": {"type": "boolean", "description": "Sync memory repo immediately (default follows config)."},
+                },
+                "required": ["section", "key", "value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_fact_set",
+            "description": "Store or supersede a structured living fact in `memory/facts.json` (tracks history when updated).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "key": {"type": "string", "description": "Stable fact identifier, e.g. 'deck_os' or 'spade_bot_repo'."},
+                    "value": {"type": "string", "description": "Current fact statement."},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "Optional search tags."},
+                    "confidence": {"type": "string", "description": "Confidence level (high|medium|low)."},
+                    "sync": {"type": "boolean", "description": "Sync memory repo immediately."},
+                },
+                "required": ["key", "value"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_journal_add",
+            "description": "Record an episodic session journal entry (summary, projects, decisions, open threads) in `memory/journal.jsonl`.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "Concise summary of what happened or was achieved."},
+                    "projects": {"type": "array", "items": {"type": "string"}, "description": "Related project names."},
+                    "decisions": {"type": "array", "items": {"type": "string"}, "description": "Key decisions made."},
+                    "open_threads": {"type": "array", "items": {"type": "string"}, "description": "Unfinished follow-ups for future sessions."},
+                    "sync": {"type": "boolean", "description": "Sync memory repo immediately."},
+                },
+                "required": ["summary"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_journal_recent",
+            "description": "Read the most recent episodic session journal entries and open threads.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Number of recent entries (default 6)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "world_status",
+            "description": "Check live readiness of Private Memory, SSH hosts, Discord bot, Jellyfin, web preview, and Blender render bridges.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "discord_inspect",
+            "description": "Read-only Discord Bot API v10 inspection (`me`, `guilds`, `channels`, `messages`) via DISCORD_BOT_TOKEN.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["me", "guilds", "channels", "messages"]},
+                    "guild_id": {"type": "string", "description": "Guild ID (for action='channels')."},
+                    "channel_id": {"type": "string", "description": "Channel ID (for action='messages')."},
+                    "limit": {"type": "integer", "description": "Max items to return (default 15)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "discord_send",
+            "description": "Send a message to a Discord channel via the configured bot (DISCORD_BOT_TOKEN).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel_id": {"type": "string", "description": "Target Discord channel ID."},
+                    "content": {"type": "string", "description": "Message text (up to 2000 chars)."},
+                },
+                "required": ["channel_id", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "jellyfin_query",
+            "description": "Inspect a Jellyfin media server (`status`, `sessions`, `libraries`, `search`, `recent`) via JELLYFIN_URL + JELLYFIN_API_KEY.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "sessions", "libraries", "search", "recent"]},
+                    "query": {"type": "string", "description": "Search term (for action='search')."},
+                    "limit": {"type": "integer", "description": "Max items (default 15)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_preview",
+            "description": "Render a web URL in headless Chromium/Playwright, capture console/page errors + screenshot, and attach the image visually.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "URL to render (e.g. http://127.0.0.1:8080)."},
+                    "viewport_width": {"type": "integer", "description": "Viewport width px (default 1280)."},
+                    "viewport_height": {"type": "integer", "description": "Viewport height px (default 800)."},
+                    "full_page": {"type": "boolean", "description": "Capture full scrolling page (default False)."},
+                    "wait_ms": {"type": "integer", "description": "Wait ms after load before screenshot (default 1000)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "render_blender_preview",
+            "description": "Render a Blender .blend file or bpy Python script (locally or on a remote SSH host) and attach the PNG visually.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "blend_path": {"type": "string", "description": "Optional .blend file path (local or remote if host set)."},
+                    "script_code": {"type": "string", "description": "Optional Python bpy script to build/modify the scene."},
+                    "host": {"type": "string", "description": "Optional SSH host alias (e.g. 'deck') to render remotely."},
+                    "engine": {"type": "string", "description": "Render engine: EEVEE or CYCLES (default EEVEE)."},
+                    "resolution": {"type": "string", "description": "Resolution WxH (default '960x540')."},
+                    "samples": {"type": "integer", "description": "Cycles samples (default 16)."},
+                    "frame": {"type": "integer", "description": "Frame number (default 1)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ssh_screenshot",
+            "description": "Download an existing remote image (`remote_path`) or capture a remote desktop screenshot over SSH and attach it visually.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "SSH host alias (e.g. 'deck')."},
+                    "remote_path": {"type": "string", "description": "Optional existing remote image path; omit to capture desktop screen."},
+                    "display": {"type": "string", "description": "X11/Wayland display (default ':0')."},
+                },
+                "required": ["host"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "self_reflect",
+            "description": "Audit empirical tool, skill, and MCP server performance (success rates, latencies, errors, unused context overhead, and self-lessons).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "scope": {"type": "string", "enum": ["all", "tools", "skills", "mcps", "lessons"]},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "self_log_lesson",
+            "description": "Persist a grounded self-knowledge lesson about what tools, skills, or MCPs work well vs add overhead.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "area": {"type": "string", "description": "Area or capability name (e.g. 'mcp:playwright', 'blender', 'ssh')."},
+                    "lesson": {"type": "string", "description": "Honest observation or rule learned from experience."},
+                    "evidence": {"type": "string", "description": "Observed metrics or examples supporting the lesson."},
+                    "sync": {"type": "boolean", "description": "Sync memory repo immediately."},
+                },
+                "required": ["area", "lesson"],
+            },
+        },
+    },
 ]
 
 
 def execute_tool_call(name: str, raw_arguments: Any) -> str:
-    """Parse model-supplied JSON tool arguments and run the matching Python function."""
+    """Parse model-supplied JSON tool arguments, execute the matching Python function, and log telemetry."""
+    t0 = time.perf_counter()
     fn = TOOL_DISPATCH.get(name)
     if fn is None:
-        return f"ERROR: Unknown tool '{name}'. Available tools: {sorted(TOOL_DISPATCH)}"
+        out = f"ERROR: Unknown tool '{name}'. Available tools: {sorted(TOOL_DISPATCH)}"
+        record_tool_outcome(name, raw_arguments, out, (time.perf_counter() - t0) * 1000.0)
+        return out
 
     try:
         if isinstance(raw_arguments, dict):
@@ -948,13 +1220,20 @@ def execute_tool_call(name: str, raw_arguments: Any) -> str:
         else:
             kwargs = json.loads(raw_arguments)
         if not isinstance(kwargs, dict):
-            return f"ERROR: Tool arguments must decode to a JSON object, got {type(kwargs).__name__}."
+            out = f"ERROR: Tool arguments must decode to a JSON object, got {type(kwargs).__name__}."
+            record_tool_outcome(name, raw_arguments, out, (time.perf_counter() - t0) * 1000.0)
+            return out
     except Exception as exc:
-        return f"ERROR parsing JSON arguments for '{name}': {exc}. Raw arguments: {raw_arguments!r}"
+        out = f"ERROR parsing JSON arguments for '{name}': {exc}. Raw arguments: {raw_arguments!r}"
+        record_tool_outcome(name, raw_arguments, out, (time.perf_counter() - t0) * 1000.0)
+        return out
 
     try:
-        return str(fn(**kwargs))
+        out = str(fn(**kwargs))
     except TypeError as exc:
-        return f"ERROR calling '{name}' with arguments {kwargs}: {exc}"
+        out = f"ERROR calling '{name}' with arguments {kwargs}: {exc}"
     except Exception as exc:
-        return f"ERROR inside tool '{name}': {exc}"
+        out = f"ERROR inside tool '{name}': {exc}"
+
+    record_tool_outcome(name, kwargs, out, (time.perf_counter() - t0) * 1000.0)
+    return out

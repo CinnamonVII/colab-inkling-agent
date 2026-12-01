@@ -23,9 +23,11 @@ import requests
 
 from .agent import DEFAULT_SYSTEM_PROMPT, ToolAgent
 from .agent_stack import AGENT_STACK_CONFIG
+from .feedback import get_visual_artifact
 from .harness import CodingHarness
 from .mcp_hub import MCP_HUB
 from .tools import get_session_todos
+from .world import get_world_readiness
 
 _HTML_PATH = Path(__file__).with_name("web_ui.html")
 _ACTIVE_WEB: dict[str, Any] = {"server": None, "thread": None, "tunnel": None}
@@ -65,6 +67,7 @@ def build_status_payload(harness: CodingHarness) -> dict[str, Any]:
         ],
         "default_temp": float(harness.agent.config.get("default_temp", 0.6)),
         "default_top_p": float(harness.agent.config.get("default_top_p", 1.0)),
+        "world": get_world_readiness(),
     }
 
 
@@ -161,6 +164,13 @@ def create_web_server(
                 self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes, head_only=head_only)
             elif path == "/api/status":
                 self._send_json(HTTPStatus.OK, _current_status(), head_only=head_only)
+            elif path.startswith("/api/artifact/"):
+                aid = path.split("/api/artifact/", 1)[1].strip("/")
+                art = get_visual_artifact(aid)
+                if art is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown artifact: {aid}"}, head_only=head_only)
+                else:
+                    self._send_bytes(HTTPStatus.OK, art["mime"], art["bytes"], head_only=head_only)
             elif path == "/favicon.ico":
                 self._send_bytes(HTTPStatus.NO_CONTENT, "image/x-icon", b"", head_only=True)
             else:
