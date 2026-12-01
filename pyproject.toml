@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "inkling-colab-agent"
+version = "0.1.0"
+description = "One-cell Google Colab Pro auto-tiered LLM + tool-calling agent (Inkling 2 Mini / Qwen 3.8-27B / gpt-oss-120b)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "openai>=1.50.0",
+    "gradio>=5.0.0",
+    "huggingface_hub>=0.25.0",
+    "requests>=2.31.0",
+    "ddgs>=7.0.0",
+    "beautifulsoup4>=4.12.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

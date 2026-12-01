@@ -1,0 +1,167 @@
+"""Offline unit tests for tier config, tool dispatch, agent streaming loop, and notebook generation."""
+
+from __future__ import annotations
+
+import ast
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "src"))
+
+# Provide lightweight module stubs if optional runtime deps are absent locally
+for mod_name in ("openai", "ddgs", "bs4", "gradio"):
+    if mod_name not in sys.modules:
+        stub = types.ModuleType(mod_name)
+        if mod_name == "openai":
+            stub.OpenAI = MagicMock()
+        elif mod_name == "ddgs":
+            stub.DDGS = MagicMock()
+        elif mod_name == "bs4":
+            stub.BeautifulSoup = MagicMock()
+        elif mod_name == "gradio":
+            stub.ChatInterface = MagicMock()
+            stub.Textbox = MagicMock()
+            stub.Checkbox = MagicMock()
+            stub.Slider = MagicMock()
+        sys.modules[mod_name] = stub
+
+from inkling_agent.agent import extract_fallback_tool_calls, stream_agent  # noqa: E402
+from inkling_agent.config import resolve_tier_config  # noqa: E402
+from inkling_agent.server import build_server_command  # noqa: E402
+from inkling_agent.tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call  # noqa: E402
+
+
+def _make_chunk(content=None, reasoning=None, tool_calls=None):
+    fn_objs = []
+    for tc in tool_calls or []:
+        fn_objs.append(
+            types.SimpleNamespace(
+                index=tc.get("index", 0),
+                id=tc.get("id"),
+                function=types.SimpleNamespace(
+                    name=tc.get("name"),
+                    arguments=tc.get("arguments"),
+                ),
+            )
+        )
+    delta = types.SimpleNamespace(
+        content=content,
+        reasoning_content=reasoning,
+        reasoning=None,
+        tool_calls=fn_objs or None,
+    )
+    return types.SimpleNamespace(choices=[types.SimpleNamespace(delta=delta)])
+
+
+class TestTierAndServerConfig(unittest.TestCase):
+    def test_l4_tier_selects_inkling_and_jinja(self):
+        cfg = resolve_tier_config(vram_gb=23.9, gpu_name="NVIDIA L4")
+        self.assertEqual(cfg["tier"], "L4_24GB")
+        self.assertEqual(cfg["backend"], "llama")
+        self.assertEqual(cfg["model_ref"], "nokeepai/Inkling-2-Mini-Unbound-GGUF:Q4_K_M")
+        self.assertEqual(cfg["default_temp"], 0.6)
+        self.assertEqual(cfg["default_top_p"], 1.0)
+
+        cmd, health_url, env = build_server_command(cfg)
+        self.assertIn("--jinja", cmd)
+        self.assertIn("-hf", cmd)
+        self.assertEqual(health_url, "http://127.0.0.1:8000/health")
+        self.assertIsNone(env)
+
+    def test_a100_40_tier(self):
+        cfg = resolve_tier_config(vram_gb=42.4, gpu_name="NVIDIA A100-SXM4-40GB")
+        self.assertEqual(cfg["tier"], "A100_40GB")
+        self.assertEqual(cfg["backend"], "llama")
+        self.assertIn("Qwen3.8-27B", cfg["model_ref"])
+
+    def test_a100_80_vllm_enables_tool_parsers(self):
+        cfg = resolve_tier_config(vram_gb=85.0, gpu_name="NVIDIA A100-SXM4-80GB")
+        self.assertEqual(cfg["tier"], "A100_80GB")
+        self.assertEqual(cfg["backend"], "vllm")
+        cmd, _, _ = build_server_command(cfg)
+        self.assertIn("--enable-auto-tool-choice", cmd)
+        self.assertIn("openai", cmd)
+        self.assertIn("openai_gptoss", cmd)
+
+
+class TestToolsAndExecution(unittest.TestCase):
+    def test_schema_matches_dispatch(self):
+        schema_names = {s["function"]["name"] for s in TOOL_SCHEMAS}
+        self.assertEqual(schema_names, set(TOOL_DISPATCH.keys()))
+
+    def test_python_and_file_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "hello.py"
+            w_res = execute_tool_call("write_file", json.dumps({"path": str(p), "content": "x = 21 * 2\n"}))
+            self.assertTrue(w_res.startswith("OK:"))
+
+            r_res = execute_tool_call("read_file", json.dumps({"path": str(p)}))
+            self.assertIn("1: x = 21 * 2", r_res)
+
+            l_res = execute_tool_call("list_files", json.dumps({"directory": tmp}))
+            self.assertIn("hello.py", l_res)
+
+            py_res = execute_tool_call("run_python", json.dumps({"code": "val = 6 * 7\nval"}))
+            self.assertIn("[return]\n42", py_res)
+
+    def test_bad_json_returns_helpful_error(self):
+        res = execute_tool_call("run_python", "{bad json")
+        self.assertIn("ERROR parsing JSON arguments", res)
+
+
+class TestAgentStreamingLoop(unittest.TestCase):
+    def test_multi_step_tool_call_is_monotonic(self):
+        round1 = [
+            _make_chunk(reasoning="Need to run "),
+            _make_chunk(reasoning="math."),
+            _make_chunk(tool_calls=[{"index": 0, "id": "tc_1", "name": "run_python", "arguments": '{"code":'}]),
+            _make_chunk(tool_calls=[{"index": 0, "arguments": ' "6 * 7"}'}]),
+        ]
+        round2 = [
+            _make_chunk(content="The answer is "),
+            _make_chunk(content="42."),
+        ]
+
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = [iter(round1), iter(round2)]
+
+        yields = list(stream_agent(mock_client, "inkling-2", "Compute 6*7", temperature=0.6, top_p=1.0))
+        self.assertTrue(len(yields) >= 4)
+
+        # Every streamed emission must monotonically extend the previous string
+        for prev, curr in zip(yields, yields[1:]):
+            self.assertTrue(curr.startswith(prev), f"Non-monotonic yield:\nPREV: {prev!r}\nCURR: {curr!r}")
+
+        final_text = yields[-1]
+        self.assertIn("[Tool Call: `run_python`]", final_text)
+        self.assertIn("42", final_text)
+        self.assertIn("The answer is 42.", final_text)
+
+    def test_fallback_raw_tool_call_parser(self):
+        calls = extract_fallback_tool_calls(
+            'Sure:\n<tool_call>{"name": "run_bash", "arguments": {"command": "echo hi"}}</tool_call>',
+            step_idx=0,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "run_bash")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"command": "echo hi"})
+
+
+class TestLauncherNotebook(unittest.TestCase):
+    def test_notebook_single_code_cell_parses(self):
+        nb_path = REPO_ROOT / "colab_launcher.ipynb"
+        self.assertTrue(nb_path.exists())
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+        self.assertEqual(len(code_cells), 1)
+        ast.parse("".join(code_cells[0]["source"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

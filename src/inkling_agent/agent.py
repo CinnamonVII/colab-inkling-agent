@@ -1,0 +1,300 @@
+"""Streaming OpenAI tool-calling agent tailored for Inkling 2 Mini, Qwen 3.8, and gpt-oss."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any, Iterator
+
+from openai import OpenAI
+
+from .tools import TOOL_SCHEMAS, execute_tool_call
+
+DEFAULT_SYSTEM_PROMPT = (
+    "You are an autonomous coding, research, and reasoning assistant running inside Google Colab.\n"
+    "You have access to tools (run_python, run_bash, read_file, write_file, list_files, web_search, fetch_url).\n"
+    "Rules:\n"
+    "1. Whenever a task needs live facts, file inspection, code execution, or math verification, invoke the tool directly "
+    "instead of narrating that you are about to call it or guessing results.\n"
+    "2. Base every claim about files, command outputs, or search results on actual tool responses."
+)
+
+_RAW_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+
+def extract_text(content: Any) -> str:
+    """Normalize plain string or Gradio 6 structured content blocks to plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and "text" in item:
+                parts.append(str(item["text"]))
+        return "\n".join(parts)
+    return str(content)
+
+
+def normalize_history(history: Any) -> list[dict[str, str]]:
+    """Convert Gradio message dicts or legacy tuple pairs into OpenAI chat messages."""
+    messages: list[dict[str, str]] = []
+    for item in history or []:
+        if isinstance(item, dict) and "role" in item and "content" in item:
+            messages.append({"role": item["role"], "content": extract_text(item["content"])})
+        elif isinstance(item, (list, tuple)) and len(item) == 2:
+            user_msg, bot_msg = item
+            if user_msg is not None:
+                messages.append({"role": "user", "content": extract_text(user_msg)})
+            if bot_msg is not None:
+                messages.append({"role": "assistant", "content": extract_text(bot_msg)})
+    return messages
+
+
+def _render_step_text(thinking_buf: str, answer_buf: str, show_thinking: bool) -> str:
+    """Render current step thinking + answer monotonically."""
+    if show_thinking and thinking_buf:
+        if answer_buf:
+            return f"[Thinking]\n{thinking_buf}\n[/Thinking]\n\n{answer_buf}"
+        return f"[Thinking]\n{thinking_buf}"
+    return answer_buf
+
+
+def extract_fallback_tool_calls(text: str, step_idx: int) -> list[dict[str, Any]]:
+    """Parse raw <tool_call>{...}</tool_call> payloads when a backend omits structured tool_calls."""
+    parsed: list[dict[str, Any]] = []
+    for idx, match in enumerate(_RAW_TOOL_CALL_RE.finditer(text)):
+        try:
+            payload = json.loads(match.group(1))
+            name = payload.get("name")
+            args = payload.get("arguments", {})
+            if name:
+                parsed.append(
+                    {
+                        "id": f"fallback_call_{step_idx}_{idx}",
+                        "type": "function",
+                        "function": {
+                            "name": str(name),
+                            "arguments": args if isinstance(args, str) else json.dumps(args),
+                        },
+                    }
+                )
+        except Exception:
+            continue
+    return parsed
+
+
+def stream_agent(
+    client: Any,
+    model_name: str,
+    prompt: Any,
+    history: Any = None,
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    tools_enabled: bool = True,
+    max_tokens: int = 2048,
+    temperature: float = 0.6,
+    top_p: float = 1.0,
+    show_thinking: bool = True,
+    max_tool_steps: int = 6,
+) -> Iterator[str]:
+    """Run a streaming OpenAI tool-calling loop, yielding strictly monotonic cumulative text."""
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    messages.extend(normalize_history(history))
+    messages.append({"role": "user", "content": extract_text(prompt)})
+
+    transcript_prefix = ""
+    steps_limit = max(1, int(max_tool_steps)) if tools_enabled else 1
+
+    for step in range(steps_limit):
+        req_kwargs: dict[str, Any] = {
+            "model": model_name,
+            "messages": messages,
+            "max_tokens": int(max_tokens),
+            "temperature": float(temperature),
+            "top_p": float(top_p),
+            "stream": True,
+        }
+        if tools_enabled:
+            req_kwargs["tools"] = TOOL_SCHEMAS
+            req_kwargs["tool_choice"] = "auto"
+
+        stream = client.chat.completions.create(**req_kwargs)
+
+        thinking_buf = ""
+        answer_buf = ""
+        tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+
+        for chunk in stream:
+            if not getattr(chunk, "choices", None):
+                continue
+            delta = chunk.choices[0].delta
+            reasoning_piece = (
+                getattr(delta, "reasoning_content", None)
+                or getattr(delta, "reasoning", None)
+                or ""
+            )
+            content_piece = getattr(delta, "content", None) or ""
+            tc_deltas = getattr(delta, "tool_calls", None) or []
+
+            if reasoning_piece:
+                thinking_buf += reasoning_piece
+            if content_piece:
+                answer_buf += content_piece
+
+            for tc in tc_deltas:
+                idx = tc.index if getattr(tc, "index", None) is not None else 0
+                entry = tool_calls_by_idx.setdefault(
+                    idx,
+                    {
+                        "id": f"call_{step}_{idx}",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if getattr(tc, "id", None):
+                    entry["id"] = tc.id
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        entry["function"]["name"] += fn.name
+                    if getattr(fn, "arguments", None):
+                        entry["function"]["arguments"] += fn.arguments
+
+            step_text = _render_step_text(thinking_buf, answer_buf, show_thinking)
+            if step_text:
+                yield transcript_prefix + step_text
+
+        ordered_tool_calls = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+        if tools_enabled and not ordered_tool_calls and "<tool_call>" in answer_buf:
+            ordered_tool_calls = extract_fallback_tool_calls(answer_buf, step)
+
+        step_final = _render_step_text(thinking_buf, answer_buf, show_thinking)
+        if step_final:
+            transcript_prefix += step_final
+            if not transcript_prefix.endswith("\n"):
+                transcript_prefix += "\n"
+
+        if not ordered_tool_calls:
+            if not transcript_prefix:
+                yield "(no text returned)"
+            return
+
+        assistant_msg = {
+            "role": "assistant",
+            "content": answer_buf or "",
+            "tool_calls": [
+                {
+                    "id": tc["id"],
+                    "type": "function",
+                    "function": {
+                        "name": tc["function"]["name"],
+                        "arguments": tc["function"]["arguments"] or "{}",
+                    },
+                }
+                for tc in ordered_tool_calls
+            ],
+        }
+        messages.append(assistant_msg)
+
+        for tc in ordered_tool_calls:
+            fn_name = tc["function"]["name"]
+            raw_args = tc["function"]["arguments"] or "{}"
+            transcript_prefix += f"\n[Tool Call: `{fn_name}`]\nArgs: `{raw_args}`\n"
+            yield transcript_prefix
+
+            tool_output = execute_tool_call(fn_name, raw_args)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "name": fn_name,
+                    "content": tool_output,
+                }
+            )
+
+            preview = (
+                tool_output
+                if len(tool_output) <= 1200
+                else tool_output[:1200] + "\n... [preview truncated]"
+            )
+            transcript_prefix += f"[Tool Result]\n```text\n{preview}\n```\n\n"
+            yield transcript_prefix
+
+    messages.append(
+        {
+            "role": "user",
+            "content": (
+                "Tool step budget reached. Provide your final answer now using only the tool results already observed."
+            ),
+        }
+    )
+    final_stream = client.chat.completions.create(
+        model=model_name,
+        messages=messages,
+        max_tokens=int(max_tokens),
+        temperature=float(temperature),
+        top_p=float(top_p),
+        stream=True,
+    )
+    thinking_buf = ""
+    answer_buf = ""
+    for chunk in final_stream:
+        if not getattr(chunk, "choices", None):
+            continue
+        delta = chunk.choices[0].delta
+        thinking_buf += (
+            getattr(delta, "reasoning_content", None)
+            or getattr(delta, "reasoning", None)
+            or ""
+        )
+        answer_buf += getattr(delta, "content", None) or ""
+        step_text = _render_step_text(thinking_buf, answer_buf, show_thinking)
+        if step_text:
+            yield transcript_prefix + step_text
+
+
+def ask_agent(client: Any, model_name: str, prompt: str, **kwargs) -> str:
+    """Stream agent output incrementally to stdout and return the full transcript."""
+    t0 = time.perf_counter()
+    printed_len = 0
+    full_text = ""
+    for full_text in stream_agent(client=client, model_name=model_name, prompt=prompt, **kwargs):
+        delta = full_text[printed_len:]
+        if delta:
+            print(delta, end="", flush=True)
+            printed_len = len(full_text)
+    elapsed = time.perf_counter() - t0
+    print(f"\n\n--- Completed in {elapsed:.1f}s ---")
+    return full_text
+
+
+class ToolAgent:
+    """Convenience wrapper binding an OpenAI client, served model ID, and tier defaults."""
+
+    def __init__(self, config: dict, model_name: str, client: Any | None = None):
+        self.config = config
+        self.model_name = model_name
+        self.client = client or OpenAI(base_url=config["api_base_url"], api_key="colab-local")
+
+    def stream(self, prompt: Any, history: Any = None, **kwargs) -> Iterator[str]:
+        kwargs.setdefault("temperature", float(self.config["default_temp"]))
+        kwargs.setdefault("top_p", float(self.config["default_top_p"]))
+        return stream_agent(
+            client=self.client,
+            model_name=self.model_name,
+            prompt=prompt,
+            history=history,
+            **kwargs,
+        )
+
+    def ask(self, prompt: str, **kwargs) -> str:
+        kwargs.setdefault("temperature", float(self.config["default_temp"]))
+        kwargs.setdefault("top_p", float(self.config["default_top_p"]))
+        return ask_agent(
+            client=self.client,
+            model_name=self.model_name,
+            prompt=prompt,
+            **kwargs,
+        )

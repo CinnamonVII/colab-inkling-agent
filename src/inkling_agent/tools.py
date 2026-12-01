@@ -1,0 +1,319 @@
+"""Colab + Web tools exposed to the model via OpenAI function schemas."""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import io
+import json
+import os
+import subprocess
+import traceback
+from pathlib import Path
+from typing import Any
+
+import requests
+from bs4 import BeautifulSoup
+from ddgs import DDGS
+
+MAX_TOOL_OUTPUT_CHARS = 8000
+TOOL_PYTHON_NS: dict[str, Any] = {"__name__": "__colab_tool__"}
+
+
+def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"\n... [truncated {len(text) - limit} chars]"
+
+
+def tool_run_python(code: str) -> str:
+    """Execute Python 3 code in a persistent sandbox namespace and capture stdout/stderr/return."""
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    result_repr = ""
+    try:
+        tree = ast.parse(code, mode="exec")
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            if tree.body and isinstance(tree.body[-1], ast.Expr):
+                body_prefix = ast.Module(body=tree.body[:-1], type_ignores=[])
+                last_expr = ast.Expression(body=tree.body[-1].value)
+                exec(compile(body_prefix, "<tool_python>", "exec"), TOOL_PYTHON_NS)
+                val = eval(compile(last_expr, "<tool_python>", "eval"), TOOL_PYTHON_NS)
+                if val is not None:
+                    result_repr = repr(val)
+            else:
+                exec(compile(tree, "<tool_python>", "exec"), TOOL_PYTHON_NS)
+    except Exception:
+        stderr_buf.write(traceback.format_exc())
+
+    parts = []
+    if stdout_buf.getvalue().strip():
+        parts.append(f"[stdout]\n{stdout_buf.getvalue().rstrip()}")
+    if stderr_buf.getvalue().strip():
+        parts.append(f"[stderr]\n{stderr_buf.getvalue().rstrip()}")
+    if result_repr:
+        parts.append(f"[return]\n{result_repr}")
+    return _truncate("\n".join(parts) if parts else "(executed with no output)")
+
+
+def tool_run_bash(command: str, timeout: int = 60) -> str:
+    """Run a bash shell command on the host/Colab VM."""
+    try:
+        clamped_timeout = min(max(int(timeout), 1), 180)
+        proc = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            timeout=clamped_timeout,
+        )
+        out = [f"exit_code={proc.returncode}"]
+        if proc.stdout.strip():
+            out.append(f"[stdout]\n{proc.stdout.rstrip()}")
+        if proc.stderr.strip():
+            out.append(f"[stderr]\n{proc.stderr.rstrip()}")
+        return _truncate("\n".join(out))
+    except subprocess.TimeoutExpired:
+        return f"ERROR: Command timed out after {timeout}s."
+    except Exception as exc:
+        return f"ERROR running bash: {exc}"
+
+
+def tool_read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
+    """Read lines from a local file with 1-based line numbers."""
+    p = Path(path).expanduser()
+    if not p.exists():
+        return f"ERROR: File not found: {p}"
+    if p.is_dir():
+        return f"ERROR: Path is a directory, use list_files instead: {p}"
+    try:
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+        if not lines:
+            return f"File: {p} (empty file, 0 lines)"
+        s = max(1, int(start_line))
+        e = min(len(lines), max(s, int(end_line)))
+        if s > len(lines):
+            return f"File: {p} has only {len(lines)} lines (requested start_line={s})."
+        numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
+        header = f"File: {p} (lines {s}-{e} of {len(lines)})"
+        return _truncate(header + "\n" + "\n".join(numbered))
+    except Exception as exc:
+        return f"ERROR reading file: {exc}"
+
+
+def tool_write_file(path: str, content: str) -> str:
+    """Write or overwrite a local file, creating parent directories automatically."""
+    p = Path(path).expanduser()
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+        return f"OK: Wrote {len(content)} chars ({len(content.splitlines())} lines) to {p}"
+    except Exception as exc:
+        return f"ERROR writing file: {exc}"
+
+
+def tool_list_files(directory: str = ".") -> str:
+    """List files and subdirectories inside a directory."""
+    root = Path(directory).expanduser()
+    if not root.exists():
+        return f"ERROR: Directory not found: {root}"
+    entries: list[str] = []
+    skip = {".git", "__pycache__", ".ipynb_checkpoints"}
+    for current, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if d not in skip)
+        rel = Path(current).relative_to(root)
+        for d in dirs:
+            entries.append(f"{rel / d}/" if str(rel) != "." else f"{d}/")
+        for f in sorted(files):
+            entries.append(str(rel / f) if str(rel) != "." else f)
+        if len(entries) >= 200:
+            entries.append("... [entry limit reached]")
+            break
+    return "\n".join(entries[:200]) if entries else "(empty directory)"
+
+
+def tool_web_search(query: str, max_results: int = 5) -> str:
+    """Search the web via DuckDuckGo without an API key."""
+    try:
+        limit = min(max(int(max_results), 1), 10)
+        with DDGS() as ddgs:
+            results = list(ddgs.text(query, max_results=limit))
+        if not results:
+            return "No results found."
+        formatted = []
+        for idx, r in enumerate(results, 1):
+            formatted.append(
+                f"{idx}. {r.get('title', 'Untitled')}\n"
+                f"   URL: {r.get('href', '')}\n"
+                f"   Snippet: {r.get('body', '')}"
+            )
+        return _truncate("\n\n".join(formatted))
+    except Exception as exc:
+        return f"ERROR searching web: {exc}"
+
+
+def tool_fetch_url(url: str, max_chars: int = 6000) -> str:
+    """Fetch a webpage URL and extract clean readable text."""
+    try:
+        resp = requests.get(
+            url,
+            timeout=15,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; ColabAgent/1.0)"},
+        )
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "")
+        if "html" in content_type.lower():
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for tag in soup(["script", "style", "noscript"]):
+                tag.decompose()
+            text = "\n".join(
+                line.strip() for line in soup.get_text("\n").splitlines() if line.strip()
+            )
+        else:
+            text = resp.text
+        return _truncate(text, limit=min(max(int(max_chars), 100), MAX_TOOL_OUTPUT_CHARS))
+    except Exception as exc:
+        return f"ERROR fetching URL: {exc}"
+
+
+TOOL_DISPATCH = {
+    "run_python": tool_run_python,
+    "run_bash": tool_run_bash,
+    "read_file": tool_read_file,
+    "write_file": tool_write_file,
+    "list_files": tool_list_files,
+    "web_search": tool_web_search,
+    "fetch_url": tool_fetch_url,
+}
+
+TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": "Execute Python 3 code in a persistent Colab sandbox and inspect stdout, stderr, or final expression value.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Python code to execute."}
+                },
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_bash",
+            "description": "Run a bash shell command on the Colab VM (files, git, pytest, packages, nvidia-smi, etc.).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to run."},
+                    "timeout": {"type": "integer", "description": "Timeout in seconds (default 60)."},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a line range from a local file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to the file."},
+                    "start_line": {"type": "integer", "description": "1-based start line (default 1)."},
+                    "end_line": {"type": "integer", "description": "1-based end line (default 200)."},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write or overwrite text into a local file (creates parent directories).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Destination file path."},
+                    "content": {"type": "string", "description": "Full file content to write."},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List files and subdirectories inside a directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "directory": {"type": "string", "description": "Directory path (default '.')."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the live internet using DuckDuckGo and return titles, URLs, and snippets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query."},
+                    "max_results": {"type": "integer", "description": "Number of results (1-10, default 5)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Download a webpage URL and extract clean readable text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "HTTP/HTTPS URL to fetch."},
+                    "max_chars": {"type": "integer", "description": "Maximum characters to return (default 6000)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+]
+
+
+def execute_tool_call(name: str, raw_arguments: Any) -> str:
+    """Parse model-supplied JSON tool arguments and run the matching Python function."""
+    fn = TOOL_DISPATCH.get(name)
+    if fn is None:
+        return f"ERROR: Unknown tool '{name}'. Available tools: {sorted(TOOL_DISPATCH)}"
+
+    try:
+        if isinstance(raw_arguments, dict):
+            kwargs = raw_arguments
+        elif raw_arguments is None or str(raw_arguments).strip() == "":
+            kwargs = {}
+        else:
+            kwargs = json.loads(raw_arguments)
+        if not isinstance(kwargs, dict):
+            return f"ERROR: Tool arguments must decode to a JSON object, got {type(kwargs).__name__}."
+    except Exception as exc:
+        return f"ERROR parsing JSON arguments for '{name}': {exc}. Raw arguments: {raw_arguments!r}"
+
+    try:
+        return str(fn(**kwargs))
+    except TypeError as exc:
+        return f"ERROR calling '{name}' with arguments {kwargs}: {exc}"
+    except Exception as exc:
+        return f"ERROR inside tool '{name}': {exc}"
