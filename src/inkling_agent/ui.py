@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+import requests
+
 from .agent import DEFAULT_SYSTEM_PROMPT, ToolAgent
 from .agent_stack import AGENT_STACK_CONFIG
 from .harness import CodingHarness
@@ -66,6 +68,11 @@ def build_status_payload(harness: CodingHarness) -> dict[str, Any]:
     }
 
 
+class _ReusableHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def create_web_server(
     agent: ToolAgent,
     harness: CodingHarness | None = None,
@@ -91,29 +98,51 @@ def create_web_server(
             raw = self.rfile.read(length) if length > 0 else b"{}"
             return json.loads(raw.decode("utf-8"))
 
-        def _send_bytes(self, status: int, content_type: str, body: bytes) -> None:
+        def _send_headers_common(self, status: int, content_type: str, content_len: int) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(content_len))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
+            self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(body)
+            self.close_connection = True
 
-        def _send_json(self, status: int, data: dict[str, Any]) -> None:
+        def _send_bytes(self, status: int, content_type: str, body: bytes, head_only: bool = False) -> None:
+            self._send_headers_common(status, content_type, len(body))
+            if not head_only and body:
+                self.wfile.write(body)
+            self.wfile.flush()
+
+        def _send_json(self, status: int, data: dict[str, Any], head_only: bool = False) -> None:
             self._send_bytes(
                 status,
                 "application/json; charset=utf-8",
                 json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                head_only=head_only,
             )
 
+        def do_OPTIONS(self) -> None:
+            self._send_bytes(HTTPStatus.NO_CONTENT, "text/plain; charset=utf-8", b"", head_only=True)
+
+        def do_HEAD(self) -> None:
+            self._serve_get(head_only=True)
+
         def do_GET(self) -> None:
+            self._serve_get(head_only=False)
+
+        def _serve_get(self, head_only: bool = False) -> None:
             path = urlparse(self.path).path
-            if path == "/":
-                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes)
+            if path == "/" or path == "/index.html":
+                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes, head_only=head_only)
             elif path == "/api/status":
-                self._send_json(HTTPStatus.OK, build_status_payload(active_harness))
+                self._send_json(HTTPStatus.OK, build_status_payload(active_harness), head_only=head_only)
+            elif path == "/favicon.ico":
+                self._send_bytes(HTTPStatus.NO_CONTENT, "image/x-icon", b"", head_only=True)
             else:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"}, head_only=head_only)
 
         def do_POST(self) -> None:
             path = urlparse(self.path).path
@@ -224,8 +253,7 @@ def create_web_server(
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
-    server = ThreadingHTTPServer((host, port), WorkbenchHandler)
-    server.daemon_threads = True
+    server = _ReusableHTTPServer((host, port), WorkbenchHandler)
     return server
 
 
@@ -294,6 +322,82 @@ def _start_cloudflared_tunnel(port: int, timeout_s: float = 25.0) -> tuple[subpr
     return proc, None
 
 
+def _verify_url_reachable(base_url: str, timeout_s: float = 12.0) -> bool:
+    """Poll `{base_url}/api/status` until HTTP 200 to confirm DNS + reverse proxy routing."""
+    deadline = time.perf_counter() + timeout_s
+    target = f"{base_url.rstrip('/')}/api/status"
+    while time.perf_counter() < deadline:
+        try:
+            resp = requests.get(target, timeout=3)
+            if resp.status_code == 200:
+                return True
+        except Exception:
+            pass
+        time.sleep(0.8)
+    return False
+
+
+def _start_localhost_run_tunnel(port: int, timeout_s: float = 15.0) -> tuple[subprocess.Popen | None, str | None]:
+    """Fallback zero-signup SSH HTTP tunnel via nokey@localhost.run."""
+    if not shutil.which("ssh"):
+        return None, None
+    proc = subprocess.Popen(
+        [
+            "ssh",
+            "-T",
+            "-n",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "ServerAliveInterval=30",
+            "-R",
+            f"80:127.0.0.1:{port}",
+            "nokey@localhost.run",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    found: list[str] = []
+    ev = threading.Event()
+    url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.(?:lhr\.life|localhost\.run)")
+
+    def _reader() -> None:
+        if not proc.stdout:
+            return
+        for line in proc.stdout:
+            if not ev.is_set():
+                m = url_re.search(line)
+                if m:
+                    found.append(m.group(0))
+                    ev.set()
+
+    threading.Thread(target=_reader, daemon=True).start()
+    ev.wait(timeout=timeout_s)
+    if found and _verify_url_reachable(found[0], timeout_s=8.0):
+        return proc, found[0]
+    if proc.poll() is None:
+        proc.terminate()
+    return None, None
+
+
+def _start_public_tunnel(port: int) -> tuple[subprocess.Popen | None, str | None]:
+    """Start and verify a public HTTPS tunnel (cloudflared http2 -> localhost.run fallback)."""
+    tun_proc, url = _start_cloudflared_tunnel(port)
+    if url:
+        if _verify_url_reachable(url, timeout_s=12.0):
+            return tun_proc, url
+        print(f"Cloudflare URL {url} failed health check; trying fallback tunnel...")
+        if tun_proc is not None and tun_proc.poll() is None:
+            tun_proc.terminate()
+    return _start_localhost_run_tunnel(port)
+
+
 def stop_ui() -> None:
     """Stop active custom web server and optional tunnel."""
     srv = _ACTIVE_WEB.get("server")
@@ -318,7 +422,9 @@ def launch_ui(
     """Launch the custom Fast/SSE Web Workbench UI and expose it on Colab or localhost."""
     stop_ui()
     listen_port = _find_free_port(port)
-    server = create_web_server(agent=agent, harness=harness, host="127.0.0.1", port=listen_port, quiet=not debug)
+    in_colab = "google.colab" in sys.modules
+    bind_host = "0.0.0.0" if in_colab else "127.0.0.1"
+    server = create_web_server(agent=agent, harness=harness, host=bind_host, port=listen_port, quiet=not debug)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     _ACTIVE_WEB["server"] = server
@@ -328,7 +434,7 @@ def launch_ui(
     colab_proxy_url = None
     public_url = None
 
-    if "google.colab" in sys.modules:
+    if in_colab:
         try:
             from google.colab import output  # type: ignore
 
@@ -337,16 +443,18 @@ def launch_ui(
             colab_proxy_url = None
 
     if share:
-        tun_proc, public_url = _start_cloudflared_tunnel(listen_port)
+        tun_proc, public_url = _start_public_tunnel(listen_port)
         _ACTIVE_WEB["tunnel"] = tun_proc
 
     if public_url:
-        print(f"\nOpen Workbench (Cloudflare): {public_url}")
+        print(f"\nOpen Workbench (Public HTTPS): {public_url}")
     elif colab_proxy_url:
-        print(f"\nOpen Workbench (Colab Proxy): {colab_proxy_url}")
+        print(f"\nOpen Workbench (Colab Proxy) : {colab_proxy_url}")
+    else:
+        print("\nWarning: public tunnel unreachable; only local loopback URL is active.")
     print(f"Local Server                 : {local_url}")
 
-    if "google.colab" in sys.modules:
+    if in_colab:
         try:
             from IPython.display import HTML, display
 

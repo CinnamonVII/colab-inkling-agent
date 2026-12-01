@@ -39,12 +39,18 @@ else:
     subprocess.run(["git", "clone", "--depth", "1", "--branch", BRANCH, REPO_URL, str(repo_dir)], check=True)
 
 os.chdir(repo_dir)
+head_sha = subprocess.check_output(["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"], text=True).strip()
+print(f"Active repo commit: {head_sha}")
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "-r", str(repo_dir / "requirements.txt")])
 subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "-e", str(repo_dir)])
 
 src_dir = str(repo_dir / "src")
 if src_dir not in sys.path:
     sys.path.insert(0, src_dir)
+
+# Force clean module reload when re-running this cell in an existing Colab kernel
+for mod_key in [m for m in sys.modules if m == "inkling_agent" or m.startswith("inkling_agent.")]:
+    del sys.modules[mod_key]
 
 from inkling_agent.bootstrap import run_all
 

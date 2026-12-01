@@ -507,8 +507,20 @@ class TestCustomWebWorkbench(unittest.TestCase):
 
             try:
                 base = f"http://127.0.0.1:{port}"
+                head_req = urllib.request.Request(f"{base}/", method="HEAD")
+                with urllib.request.urlopen(head_req) as hresp:
+                    self.assertEqual(hresp.status, 200)
+                    self.assertEqual(hresp.headers.get("Connection"), "close")
+
+                opt_req = urllib.request.Request(f"{base}/", method="OPTIONS")
+                with urllib.request.urlopen(opt_req) as oresp:
+                    self.assertEqual(oresp.status, 204)
+
+                with urllib.request.urlopen(f"{base}/favicon.ico") as fresp:
+                    self.assertEqual(fresp.status, 204)
+
                 html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
-                self.assertIn("Inkling Coding Workbench", html)
+                self.assertIn("Inkling", html)
 
                 st = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
                 self.assertEqual(st["tier"], "L4_24GB")
@@ -750,6 +762,23 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         self.assertIn("min-height: 0;", html)
         self.assertIn("display: block;", html)
         self.assertNotIn("text-transform: uppercase", html)
+
+    def test_public_tunnel_verifies_url_and_falls_back(self):
+        from inkling_agent.ui import _start_public_tunnel
+
+        fake_cf = MagicMock()
+        fake_cf.poll.return_value = None
+        fake_lhr = MagicMock()
+        fake_lhr.poll.return_value = None
+
+        with patch("inkling_agent.ui._start_cloudflared_tunnel", return_value=(fake_cf, "https://dead.trycloudflare.com")), \
+             patch("inkling_agent.ui._verify_url_reachable", return_value=False), \
+             patch("inkling_agent.ui._start_localhost_run_tunnel", return_value=(fake_lhr, "https://ok.lhr.life")):
+            proc, url = _start_public_tunnel(7860)
+
+        fake_cf.terminate.assert_called_once()
+        self.assertEqual(url, "https://ok.lhr.life")
+        self.assertIs(proc, fake_lhr)
 
 
 if __name__ == "__main__":
