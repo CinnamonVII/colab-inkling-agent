@@ -561,8 +561,12 @@ class TestCustomWebWorkbench(unittest.TestCase):
                 types_seen = [e["type"] for e in events]
                 self.assertIn("approval", types_seen)
                 self.assertIn("done", types_seen)
-                final_chunk = [e["text"] for e in events if e["type"] == "chunk"][-1]
+                chunk_events = [e for e in events if e["type"] == "chunk"]
+                final_chunk = chunk_events[-1]["text"]
                 self.assertIn("42 confirmed.", final_chunk)
+                self.assertGreater(chunk_events[-1]["est_tokens"], 0)
+                self.assertEqual(chunk_events[-1]["context_len"], 32768)
+                self.assertIn("live_tok_per_s", chunk_events[-1])
             finally:
                 srv.shutdown()
                 srv.server_close()

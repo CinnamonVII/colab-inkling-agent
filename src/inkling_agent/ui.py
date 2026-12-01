@@ -213,9 +213,14 @@ def create_web_server(
             def _worker() -> None:
                 orig_cb = active_harness.approval_cb
                 active_harness.approval_cb = _web_approval
+                user_msg = str(req.get("message", ""))
+                ctx_len = int(active_harness.agent.config.get("context_len", 32768))
+                base_tokens = active_harness.estimated_context_tokens() + (len(user_msg) // 4)
+                compacted_rechecked = False
+                t_stream = time.perf_counter()
                 try:
                     for text in active_harness.stream_turn(
-                        user_input=str(req.get("message", "")),
+                        user_input=user_msg,
                         system_prompt=str(req.get("system_prompt") or DEFAULT_SYSTEM_PROMPT),
                         tools_enabled=bool(req.get("tools_enabled", True)),
                         max_tokens=int(req.get("max_tokens", 8192)),
@@ -225,7 +230,20 @@ def create_web_server(
                         max_tool_steps=int(req.get("max_tool_steps", 8)),
                         images=req.get("images") or None,
                     ):
-                        out_q.put({"type": "chunk", "text": text})
+                        if not compacted_rechecked and text.startswith("[Auto-Compact:"):
+                            base_tokens = active_harness.estimated_context_tokens() + (len(user_msg) // 4)
+                            compacted_rechecked = True
+                        gen_toks = len(text) // 4
+                        elapsed = max(0.05, time.perf_counter() - t_stream)
+                        out_q.put(
+                            {
+                                "type": "chunk",
+                                "text": text,
+                                "est_tokens": base_tokens + gen_toks,
+                                "context_len": ctx_len,
+                                "live_tok_per_s": round(gen_toks / elapsed, 1) if gen_toks > 0 else 0.0,
+                            }
+                        )
                     out_q.put({"type": "done"})
                 except Exception as exc:
                     out_q.put({"type": "error", "error": str(exc)})

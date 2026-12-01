@@ -614,6 +614,18 @@
     let activeController = null;
     let defaultsApplied = false;
     let attachedImages = [];
+    let lastBaseTokens = 0;
+    let lastContextLen = 32768;
+    let lastEditsCount = 0;
+
+    function updateContextMeter(estTokens, contextLen, editsCount) {
+      const ctx = Math.max(1, Number(contextLen) || 32768);
+      const est = Math.max(0, Number(estTokens) || 0);
+      const pct = Math.min(100, (est / ctx) * 100);
+      const editsLabel = (typeof editsCount === "number") ? `, ${editsCount} edits` : "";
+      document.getElementById("ctxMeta").textContent = `${est} / ${ctx} tokens (${pct.toFixed(1)}%${editsLabel})`;
+      document.getElementById("ctxFill").style.width = `${Math.round(pct)}%`;
+    }
 
     function esc(s) {
       return String(s)
@@ -989,9 +1001,11 @@
         const res = await fetch("/api/status");
         const st = await res.json();
         document.getElementById("modelMeta").textContent = `${st.tier}, ${st.model} (${st.backend})`;
-        document.getElementById("ctxMeta").textContent = `${st.est_tokens} / ${st.context_len} estimated tokens (${st.edits_count} edits)`;
-        const pct = Math.min(100, Math.round((st.est_tokens / Math.max(st.context_len, 1)) * 100));
-        document.getElementById("ctxFill").style.width = `${pct}%`;
+        lastBaseTokens = st.est_tokens;
+        lastContextLen = st.context_len;
+        lastEditsCount = st.edits_count;
+        const draftTokens = Math.ceil((document.getElementById("promptInput").value || "").length / 4);
+        updateContextMeter(lastBaseTokens + draftTokens, lastContextLen, lastEditsCount);
         document.getElementById("topWorkdir").textContent = `workdir: ${st.workdir}`;
         document.getElementById("topSha").textContent = `agent-stack: ${st.agent_stack_sha || "not synced"}`;
         const ls = st.last_stats || {};
@@ -1147,6 +1161,12 @@
               const payload = JSON.parse(line.slice(6));
               if (payload.type === "chunk") {
                 renderStackedBlocks(stack, payload.text);
+                if (typeof payload.est_tokens === "number") {
+                  updateContextMeter(payload.est_tokens, payload.context_len || lastContextLen, lastEditsCount);
+                }
+                if (payload.live_tok_per_s) {
+                  document.getElementById("topTelemetry").textContent = `live: ${payload.live_tok_per_s} tok/s`;
+                }
                 const feed = document.getElementById("feed");
                 feed.scrollTop = feed.scrollHeight;
               } else if (payload.type === "approval") {
@@ -1169,6 +1189,12 @@
         await refreshStatus();
       }
     }
+
+    document.getElementById("promptInput").addEventListener("input", (e) => {
+      if (activeController) return;
+      const draftTokens = Math.ceil((e.target.value || "").length / 4);
+      updateContextMeter(lastBaseTokens + draftTokens, lastContextLen, lastEditsCount);
+    });
 
     document.getElementById("promptInput").addEventListener("keydown", (e) => {
       if (e.key === "Enter" && !e.shiftKey) {
