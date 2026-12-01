@@ -499,6 +499,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
             }
             agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
             harness = CodingHarness(agent=agent, workdir=tmp, mode="auto")
+            harness.auto_save_sessions = False
             srv = create_web_server(agent=agent, harness=harness, host="127.0.0.1", port=0, quiet=True)
             port = srv.server_address[1]
             t = threading.Thread(target=srv.serve_forever, daemon=True)
