@@ -24,7 +24,7 @@ One-cell Google Colab Pro launcher that automatically detects your attached GPU,
 ## Auto-Syncing Skills & MCPs from `agent-stack`
 
 - At startup (and automatically via throttled remote `git ls-remote` checks every 5 minutes when enabled, or manually via `sync_agent_stack`), the agent pulls `CinnamonVII/agent-stack`, installs any new/updated skills from `data/skills.lock.tsv` and `skills/`, applies `data/fixups.tsv`, and reloads `data/mcp.json`.
-- Because `CinnamonVII/agent-stack` is private, store a GitHub PAT in **Colab Secrets** as `GITHUB_TOKEN` (this single secret authenticates both pulling `agent-stack` and pushing `memory/` updates).
+- Both `colab-inkling-agent` and `CinnamonVII/agent-stack` are public, so pulling skills & MCPs works with zero auth. Add a Colab Secret named **`GITHUB_TOKEN`** only if you also want to push `memory/` updates back to GitHub or use the `github` MCP.
 - Compatible remote MCPs (like `context7` out of the box, or `github` when `GITHUB_TOKEN` / `GITHUB_MCP_PAT` is set) and local `npx`/`uvx` MCPs (when `node`/`uv` are present on the VM) become callable directly via `mcp_call`.
 
 ## Persistent Memory Across Colab Sessions

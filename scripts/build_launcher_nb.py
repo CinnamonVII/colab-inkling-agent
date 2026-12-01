@@ -24,9 +24,7 @@ SYNC_AGENT_STACK = True  # @param {type:"boolean"}
 AUTO_UPDATE_AGENT_STACK = True  # @param {type:"boolean"}
 AGENT_STACK_URL = "https://github.com/CinnamonVII/agent-stack.git"  # @param {type:"string"}
 GITHUB_TOKEN = ""  # @param {type:"string"}
-# @markdown Store a GitHub PAT in Colab Secrets as `GITHUB_TOKEN` (recommended instead of pasting above) to:
-# @markdown 1) pull private `CinnamonVII/agent-stack` MCPs & skills automatically (and sync when updated), and
-# @markdown 2) push `memory/` updates back to GitHub.
+# @markdown Optional: store a GitHub PAT in Colab Secrets as `GITHUB_TOKEN` (recommended instead of pasting above) if you want `memory_write` / `memory_sync` to push `memory/` back to GitHub or to authenticate the `github` MCP. (Syncing public `CinnamonVII/agent-stack` works without a token.)
 
 repo_dir = Path("/content/colab-inkling-agent") if Path("/content").exists() else Path.cwd() / "colab-inkling-agent"
 
