@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import stat
 import subprocess
 import tempfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 _TOPIC_RE = re.compile(r"[^A-Za-z0-9._-]+")
 MAX_MEMORY_CONTEXT_CHARS = 6000
@@ -37,6 +41,10 @@ class MemoryConfig:
     @property
     def memory_dir(self) -> Path:
         return self.repo_dir / "memory"
+
+    @property
+    def sessions_dir(self) -> Path:
+        return self.memory_dir / "sessions"
 
 
 MEMORY_CONFIG = MemoryConfig()
@@ -299,3 +307,142 @@ def memory_write(
         sync_status = memory_sync(commit_message=msg)
         return f"{summary} {sync_status}"
     return summary
+
+
+def _tokenize_search(text: str) -> list[str]:
+    return [tok for tok in re.findall(r"[a-z0-9_]+", text.lower()) if len(tok) >= 2]
+
+
+def memory_search(query: str, top_k: int = 5) -> str:
+    """BM25-style ranked search across all markdown notes in `memory/`."""
+    mem_dir = MEMORY_CONFIG.memory_dir
+    if not mem_dir.exists():
+        return "No memory directory found."
+    q_terms = _tokenize_search(query or "")
+    if not q_terms:
+        return "ERROR: Query must contain at least one alphanumeric search term."
+
+    chunks: list[tuple[str, str, list[str]]] = []
+    for fpath in sorted(mem_dir.glob("*.md")):
+        if not fpath.is_file():
+            continue
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        for raw_block in re.split(r"\n{2,}", text):
+            block = raw_block.strip()
+            if not block:
+                continue
+            tokens = _tokenize_search(block)
+            if tokens:
+                chunks.append((fpath.name, block, tokens))
+
+    if not chunks:
+        return "No searchable memory content stored yet."
+
+    n_docs = len(chunks)
+    avg_len = sum(len(c[2]) for c in chunks) / max(n_docs, 1)
+    df: Counter[str] = Counter()
+    for _, _, toks in chunks:
+        for term in set(toks):
+            df[term] += 1
+
+    q_lower = (query or "").strip().lower()
+    scored: list[tuple[float, str, str]] = []
+    k1, b = 1.5, 0.75
+    for fname, block, toks in chunks:
+        tf = Counter(toks)
+        doc_len = len(toks)
+        score = 0.0
+        for qt in q_terms:
+            freq = tf.get(qt, 0)
+            if freq == 0:
+                # Partial prefix bonus for morphological variants (e.g. deploy -> deployed)
+                freq = sum(0.5 for tok in tf if tok.startswith(qt) or qt.startswith(tok))
+            if freq > 0:
+                idf = math.log((n_docs - df.get(qt, 0) + 0.5) / (df.get(qt, 0) + 0.5) + 1.0)
+                score += idf * ((freq * (k1 + 1.0)) / (freq + k1 * (1.0 - b + b * (doc_len / max(avg_len, 1.0)))))
+        if q_lower in block.lower():
+            score += 2.0
+        if score > 0:
+            scored.append((score, fname, block))
+
+    if not scored:
+        return f"No memory entries matched '{query}'."
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    limit = min(max(int(top_k), 1), 15)
+    out = [
+        f"{idx}. [{fname}] (score={sc:.2f})\n{blk[:600]}"
+        for idx, (sc, fname, blk) in enumerate(scored[:limit], 1)
+    ]
+    return "\n\n".join(out)
+
+
+def _sanitize_session_id(session_id: str) -> str:
+    cleaned = Path(session_id or "session").name
+    if cleaned.lower().endswith(".json"):
+        cleaned = cleaned[:-5]
+    cleaned = _TOPIC_RE.sub("_", cleaned).strip("._-")
+    return cleaned or "session"
+
+
+def save_session(
+    session_id: str,
+    history: list[dict[str, Any]],
+    todos: list[dict[str, str]] | None = None,
+    mode: str = "auto",
+    model_name: str = "",
+) -> Path:
+    """Persist session conversation history + todos cleanly under `memory/sessions/`."""
+    sdir = MEMORY_CONFIG.sessions_dir
+    sdir.mkdir(parents=True, exist_ok=True)
+    safe_id = _sanitize_session_id(session_id)
+    path = sdir / f"{safe_id}.json"
+    payload = {
+        "session_id": safe_id,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "model": model_name,
+        "mode": mode,
+        "todos": todos or [],
+        "history": history,
+    }
+    path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def list_sessions() -> list[dict[str, Any]]:
+    """Return metadata for saved sessions sorted newest-first."""
+    sdir = MEMORY_CONFIG.sessions_dir
+    if not sdir.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    for p in sdir.glob("*.json"):
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            hist = data.get("history") or []
+            first_user = next((m.get("content", "") for m in hist if m.get("role") == "user"), "")
+            entries.append(
+                {
+                    "session_id": data.get("session_id", p.stem),
+                    "updated_at": data.get("updated_at", ""),
+                    "messages": len(hist),
+                    "model": data.get("model", ""),
+                    "preview": str(first_user).splitlines()[0][:80] if first_user else "(empty)",
+                }
+            )
+        except Exception:
+            continue
+    entries.sort(key=lambda e: e.get("updated_at", ""), reverse=True)
+    return entries
+
+
+def load_session(session_id: str = "latest") -> dict[str, Any]:
+    """Load a saved session dict by ID or `'latest'`."""
+    if session_id == "latest":
+        items = list_sessions()
+        if not items:
+            raise FileNotFoundError("No saved sessions found.")
+        session_id = items[0]["session_id"]
+    path = MEMORY_CONFIG.sessions_dir / f"{_sanitize_session_id(session_id)}.json"
+    if not path.exists():
+        raise FileNotFoundError(f"Session '{session_id}' not found.")
+    return json.loads(path.read_text(encoding="utf-8"))

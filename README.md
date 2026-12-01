@@ -14,21 +14,26 @@ One-cell Google Colab Pro launcher that automatically detects your attached GPU,
 
 - `run_python` — stateful Python sandbox with `stdout`, `stderr`, and expression return capture
 - `run_bash` — shell command runner inside the Colab VM
+- `bg_start` / `bg_status` / `bg_logs` / `bg_stop` — persistent background daemons, servers, and watchers
 - `read_file` / `edit_file` / `write_file` / `grep_search` / `glob_files` / `list_files` — surgical diff-based code editing and repo search
+- `view_image` + Web UI image upload / `Ctrl+V` paste — multimodal vision (`mmproj` auto-loaded on `llama.cpp`)
+- `code_outline` / `code_references` / `code_diagnostics` — AST symbol outline, definition-first reference lookup, syntax + ruff/pyright/tsc checks
 - `todo_write` — structured task checklist (`pending`, `in_progress`, `completed`)
-- `web_search` — keyless DuckDuckGo search (`ddgs`)
-- `fetch_url` — webpage text extraction (`requests` + `beautifulsoup4`)
-- `memory_read` / `memory_write` / `memory_list` / `memory_sync` — persistent markdown memory under [`memory/`](memory/MEMORY.md) synced to GitHub
+- `web_search` / `fetch_url` — keyless DuckDuckGo search + webpage text extraction
+- `memory_read` / `memory_write` / `memory_search` / `memory_list` / `memory_sync` — persistent markdown memory + BM25 search + `/sessions`/`/save`/`/resume` transcripts under `memory/`
 - `sync_agent_stack` / `list_skills` / `read_skill` — live sync + on-demand skill loading from `CinnamonVII/agent-stack`
 - `mcp_list_servers` / `mcp_list_tools` / `mcp_call` — live MCP client bridging remote HTTP and local stdio MCP servers from `agent-stack/data/mcp.json`
+- `ssh_hosts` / `ssh_exec` / `ssh_scp` — OpenSSH remote execution & file transfer (configure `SSH_PRIVATE_KEY` + optional `SSH_HOSTS_JSON` in Colab Secrets)
 
-## Coding Harness (`CodingHarness` + `inkling` CLI)
+## Coding Harness (`CodingHarness` + `inkling` CLI + `/eval`)
 
 Designed specifically to keep prompt overhead lean inside Inkling 2 Mini's 32K context window while providing Claude Code / Codex / Antigravity workflows in both the custom **Web Workbench UI** (`ui.py` over SSE + `cloudflared`/Colab proxy) and **terminal CLI**:
 
 - **Project Context:** Auto-loads `AGENTS.md` / `CLAUDE.md` from the active workspace.
 - **Approval Modes (`/mode auto | ask | plan`):** Full auto execution, per-tool confirmation, or read-only planning mode.
 - **Session Diffs & Rollback (`/diff`, `/undo`):** Unified diffs of every session edit and one-command undo.
+- **Session Persistence (`/sessions`, `/save`, `/resume`):** Auto-saves chats + todos to `memory/sessions/` and optionally pushes them to GitHub.
+- **Live Telemetry & Benchmarks (`/status`, `/eval`):** Live `tok/s` & TTFT tracking per turn plus repeatable `inkling-eval` tool-use benchmarks.
 - **Auto-Compaction (`/compact`):** Automatically summarizes older turns at 75% of the model's context limit while keeping recent turns verbatim.
 - **Terminal CLI:** Run `inkling` (interactive REPL) or `inkling -p "Fix failing test"` in a Colab Terminal once the local server is up.
 

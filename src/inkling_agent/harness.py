@@ -7,6 +7,7 @@ import difflib
 import subprocess
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
@@ -20,7 +21,14 @@ from .agent_stack import (
     tool_list_skills,
 )
 from .mcp_hub import tool_mcp_list_servers
-from .memory import memory_list
+from .memory import (
+    list_sessions,
+    load_session,
+    memory_list,
+    memory_sync,
+    save_session,
+)
+from .proc_ssh import BG_MANAGER, tool_ssh_hosts
 from .tools import (
     MUTATING_TOOLS,
     execute_tool_call,
@@ -39,7 +47,13 @@ HELP_TEXT = """Available harness commands:
   /diff                  Show unified diffs from this session (+ git status if in repo)
   /undo                  Revert the most recent write_file / edit_file change
   /todo                  Display the current task checklist
-  /status                Show model, context usage estimate, mode, skills & MCP count
+  /status                Show model, context usage, live tok/s telemetry, mode, skills & MCP count
+  /sessions              List persisted sessions saved under `memory/sessions/`
+  /save [id]             Save session transcript (append `sync` to push to GitHub)
+  /resume [id|latest]    Restore a previously saved session + task checklist
+  /eval [quick]          Run live tool-use, coding & tok/s eval suite against the active model
+  /bg                    Show active/exited background processes
+  /ssh                   Show configured SSH host aliases and key status
   /skills                List synced agent-stack skills
   /mcp                   List synced agent-stack MCP servers
   /memory                List persistent GitHub memory files
@@ -114,6 +128,8 @@ class CodingHarness:
         self.mode = mode
         self.approval_cb = approval_cb
         self.auto_compact_ratio = float(auto_compact_ratio)
+        self.session_id = datetime.now(timezone.utc).strftime("session_%Y%m%d_%H%M%S")
+        self.auto_save_sessions = True
         self.history: list[dict[str, str]] = []
         self.edit_history: list[FileEditRecord] = []
         self.always_allowed_tools: set[str] = set()
@@ -272,13 +288,31 @@ class CodingHarness:
         ctx_limit = int(self.agent.config.get("context_len", 32768))
         pct = min(100.0, (est / max(ctx_limit, 1)) * 100.0)
         todos = get_session_todos()
+        st = getattr(self.agent, "last_stats", {}) or {}
+        perf = (
+            f"Last turn: {st.get('tok_per_s', 0.0)} tok/s | TTFT {st.get('ttft_s', 0.0)}s | "
+            f"{st.get('completion_tokens', 0)} tok"
+            if st
+            else "Last turn: -"
+        )
         return (
             f"Tier: {self.agent.config.get('tier', 'custom')} | "
             f"Model: {self.agent.model_name} | Backend: {self.agent.config.get('backend', 'openai')}\n"
-            f"Workdir: {self.workdir} | Mode: {self.mode} | History: {len(self.history)} msgs\n"
+            f"Session: `{self.session_id}` | Workdir: {self.workdir} | Mode: {self.mode} | History: {len(self.history)} msgs\n"
             f"Context: ~{est} / {ctx_limit} tokens ({pct:.1f}%) | "
             f"Session edits: {len(self.edit_history)} | Todos: {len(todos)}\n"
-            f"Agent-stack SHA: {AGENT_STACK_CONFIG.last_remote_sha[:8] or 'not synced'}"
+            f"{perf} | Agent-stack SHA: {AGENT_STACK_CONFIG.last_remote_sha[:8] or 'not synced'}"
+        )
+
+    def _save_current_session(self, session_id: str | None = None) -> Path:
+        sid = session_id or self.session_id
+        self.session_id = sid
+        return save_session(
+            session_id=sid,
+            history=self.history,
+            todos=get_session_todos(),
+            mode=self.mode,
+            model_name=self.agent.model_name,
         )
 
     def handle_command(self, line: str) -> tuple[bool, str]:
@@ -313,6 +347,45 @@ class CodingHarness:
             return False, "\n".join(f"{markers[t['status']]} {t['title']}" for t in todos)
         if cmd == "/status":
             return False, self.format_status()
+        if cmd == "/sessions":
+            rows = list_sessions()
+            if not rows:
+                return False, "No saved sessions found in `memory/sessions/`."
+            return False, "\n".join(
+                f"- `{r['session_id']}` ({r['messages']} msgs, {r['updated_at'][:19]}): {r['preview']}"
+                for r in rows[:20]
+            )
+        if cmd == "/save":
+            tokens = arg.split()
+            do_sync = "sync" in tokens
+            explicit_id = next((t for t in tokens if t != "sync"), None)
+            saved_path = self._save_current_session(explicit_id)
+            msg = f"Saved session `{self.session_id}` to `{saved_path}` ({len(self.history)} msgs)."
+            if do_sync:
+                msg += "\n" + memory_sync(commit_message=f"session: save {self.session_id}")
+            return False, msg
+        if cmd == "/resume":
+            target_id = arg or "latest"
+            try:
+                data = load_session(target_id)
+            except Exception as exc:
+                return False, f"ERROR loading session `{target_id}`: {exc}"
+            self.session_id = str(data.get("session_id", target_id))
+            self.history = normalize_history(data.get("history") or [])
+            self._preserve_compacted_history = True
+            set_session_todos(data.get("todos") or [])
+            if data.get("mode") in VALID_MODES:
+                self.mode = data["mode"]
+            return False, f"Resumed `{self.session_id}` ({len(self.history)} msgs, mode={self.mode})."
+        if cmd == "/eval":
+            from .evals import run_eval_suite
+
+            res = run_eval_suite(self.agent, quick=(arg.lower() == "quick"))
+            return False, res["report"]
+        if cmd == "/bg":
+            return False, BG_MANAGER.status(task_id=arg)
+        if cmd == "/ssh":
+            return False, tool_ssh_hosts()
         if cmd == "/skills":
             return False, tool_list_skills()
         if cmd == "/mcp":
@@ -339,6 +412,7 @@ class CodingHarness:
         top_p: float | None = None,
         show_thinking: bool = True,
         max_tool_steps: int = 8,
+        images: list[str] | None = None,
     ) -> Iterator[str]:
         """Run one harness turn (slash command OR streamed agent loop with auto-compaction)."""
         self.bind_hooks()
@@ -376,6 +450,7 @@ class CodingHarness:
             max_tool_steps=max_tool_steps,
             tool_executor=self._guarded_execute,
             extra_system_context=self._build_extra_system_context(),
+            images=images,
         ):
             final_step_text = chunk_text
             yield prefix_notice + chunk_text
@@ -386,6 +461,11 @@ class CodingHarness:
                 {"role": "assistant", "content": final_step_text},
             ]
         )
+        if self.auto_save_sessions:
+            try:
+                self._save_current_session()
+            except Exception:
+                pass
 
     def run_turn(self, user_input: str, **kwargs) -> str:
         """Stream a turn incrementally to stdout and return the final text."""
@@ -397,7 +477,15 @@ class CodingHarness:
             if delta:
                 print(delta, end="", flush=True)
                 printed = len(full_text)
-        print(f"\n\n--- Completed in {time.perf_counter() - t0:.1f}s ---")
+        st = getattr(self.agent, "last_stats", {}) or {}
+        if st:
+            print(
+                f"\n\n--- Completed in {st.get('elapsed_s', time.perf_counter() - t0):.1f}s | "
+                f"TTFT {st.get('ttft_s', 0.0):.2f}s | {st.get('completion_tokens', 0)} tok "
+                f"({st.get('tok_per_s', 0.0):.1f} tok/s) ---"
+            )
+        else:
+            print(f"\n\n--- Completed in {time.perf_counter() - t0:.1f}s ---")
         return full_text
 
 

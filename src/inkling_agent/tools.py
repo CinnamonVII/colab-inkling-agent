@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import ast
+import base64
 import contextlib
 import difflib
 import fnmatch
 import io
 import json
+import mimetypes
 import os
 import re
 import subprocess
@@ -20,10 +22,21 @@ from bs4 import BeautifulSoup
 from ddgs import DDGS
 
 from .agent_stack import tool_list_skills, tool_read_skill, tool_sync_agent_stack
+from .code_intel import tool_code_diagnostics, tool_code_outline, tool_code_references
 from .mcp_hub import tool_mcp_call, tool_mcp_list_servers, tool_mcp_list_tools
-from .memory import memory_list, memory_read, memory_sync, memory_write
+from .memory import memory_list, memory_read, memory_search, memory_sync, memory_write
+from .proc_ssh import (
+    tool_bg_logs,
+    tool_bg_start,
+    tool_bg_status,
+    tool_bg_stop,
+    tool_ssh_exec,
+    tool_ssh_hosts,
+    tool_ssh_scp,
+)
 
 MAX_TOOL_OUTPUT_CHARS = 8000
+MAX_IMAGE_BYTES = 15 * 1024 * 1024
 TOOL_PYTHON_NS: dict[str, Any] = {"__name__": "__colab_tool__"}
 MUTATING_TOOLS = {
     "run_python",
@@ -33,12 +46,57 @@ MUTATING_TOOLS = {
     "memory_write",
     "memory_sync",
     "mcp_call",
+    "bg_start",
+    "bg_stop",
+    "ssh_exec",
+    "ssh_scp",
 }
 
 _HARNESS_STATE: dict[str, Any] = {
     "on_file_change": None,  # Optional Callable[[Path, bool, str | None, str], None]
     "todos": [],
+    "pending_images": [],
 }
+
+
+def pop_pending_images() -> list[str]:
+    """Drain image data-URLs queued by `view_image` during the active tool round."""
+    imgs = list(_HARNESS_STATE["pending_images"])
+    _HARNESS_STATE["pending_images"].clear()
+    return imgs
+
+
+def encode_image_data_url(image_or_path: str) -> str:
+    """Convert an existing local image path into a base64 data URL (or return existing data URL)."""
+    raw = (image_or_path or "").strip()
+    if raw.startswith("data:image/"):
+        return raw
+    p = Path(raw).expanduser()
+    if not p.exists() or p.is_dir():
+        raise FileNotFoundError(f"Image file not found: {p}")
+    size = p.stat().st_size
+    if size > MAX_IMAGE_BYTES:
+        raise ValueError(f"Image exceeds 15 MB limit ({size} bytes): {p}")
+    mime, _ = mimetypes.guess_type(str(p))
+    if not mime or not mime.startswith("image/"):
+        ext_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
+        mime = ext_map.get(p.suffix.lower())
+    if not mime:
+        raise ValueError(f"Unsupported image extension '{p.suffix}' for {p}")
+    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+    return f"data:{mime};base64,{b64}"
+
+
+def tool_view_image(path: str) -> str:
+    """Attach a local image file to the next model step for multimodal inspection."""
+    try:
+        data_url = encode_image_data_url(path)
+    except Exception as exc:
+        return f"ERROR loading image: {exc}"
+    _HARNESS_STATE["pending_images"].append(data_url)
+    p = Path(path).expanduser()
+    size = p.stat().st_size if p.exists() else len(data_url)
+    return f"OK: Attached image `{path}` ({size} bytes) for visual inspection on the next step."
 
 
 def set_harness_hooks(on_file_change: Callable[[Path, bool, str | None, str], None] | None = None) -> None:
@@ -369,17 +427,26 @@ def tool_fetch_url(url: str, max_chars: int = 6000) -> str:
 TOOL_DISPATCH = {
     "run_python": tool_run_python,
     "run_bash": tool_run_bash,
+    "bg_start": tool_bg_start,
+    "bg_status": tool_bg_status,
+    "bg_logs": tool_bg_logs,
+    "bg_stop": tool_bg_stop,
     "read_file": tool_read_file,
     "write_file": tool_write_file,
     "edit_file": tool_edit_file,
+    "view_image": tool_view_image,
     "grep_search": tool_grep_search,
     "glob_files": tool_glob_files,
     "list_files": tool_list_files,
+    "code_outline": tool_code_outline,
+    "code_references": tool_code_references,
+    "code_diagnostics": tool_code_diagnostics,
     "todo_write": tool_todo_write,
     "web_search": tool_web_search,
     "fetch_url": tool_fetch_url,
     "memory_read": memory_read,
     "memory_write": memory_write,
+    "memory_search": memory_search,
     "memory_list": memory_list,
     "memory_sync": memory_sync,
     "sync_agent_stack": tool_sync_agent_stack,
@@ -388,6 +455,9 @@ TOOL_DISPATCH = {
     "mcp_list_servers": tool_mcp_list_servers,
     "mcp_list_tools": tool_mcp_list_tools,
     "mcp_call": tool_mcp_call,
+    "ssh_hosts": tool_ssh_hosts,
+    "ssh_exec": tool_ssh_exec,
+    "ssh_scp": tool_ssh_scp,
 }
 
 TOOL_SCHEMAS = [
@@ -693,6 +763,171 @@ TOOL_SCHEMAS = [
                     "arguments": {"type": "object", "description": "JSON object arguments for the MCP tool."},
                 },
                 "required": ["server", "tool"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bg_start",
+            "description": "Start a non-blocking background shell process (server, watcher, build) and return task_id.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Shell command to run in background."},
+                    "name": {"type": "string", "description": "Optional short label."},
+                    "cwd": {"type": "string", "description": "Optional working directory."},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bg_status",
+            "description": "Check running/exited status of background processes.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string", "description": "Optional task_id (omit to list all)."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bg_logs",
+            "description": "Read the tail of a background task's log output.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "string", "description": "Background task_id."},
+                    "tail_lines": {"type": "integer", "description": "Lines to return (default 80)."},
+                },
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "bg_stop",
+            "description": "Terminate a running background task cleanly.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task_id": {"type": "string", "description": "Background task_id."}},
+                "required": ["task_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "view_image",
+            "description": "Attach a local screenshot/image file (png/jpg/webp/gif) for multimodal visual inspection.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Path to the image file."}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "code_outline",
+            "description": "AST/symbol outline of a source file (classes, methods, signatures, line ranges).",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "Source file path."}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "code_references",
+            "description": "Find symbol definitions and call-site references across the codebase.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "symbol": {"type": "string", "description": "Exact identifier/symbol name."},
+                    "directory": {"type": "string", "description": "Root path (default '.')."},
+                    "max_results": {"type": "integer", "description": "Max hits (default 60)."},
+                },
+                "required": ["symbol"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "code_diagnostics",
+            "description": "Run Python AST syntax checks plus ruff/pyright/tsc diagnostics when installed.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "description": "File or directory (default '.')."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "memory_search",
+            "description": "Semantic BM25 keyword search across all persistent notes in `memory/*.md`.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query."},
+                    "top_k": {"type": "integer", "description": "Top matching snippets (default 5)."},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ssh_hosts",
+            "description": "List configured SSH host aliases (SSH_HOSTS_JSON / ~/.ssh/config) and key status.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ssh_exec",
+            "description": "Execute a remote shell command over OpenSSH (`ssh`).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "host": {"type": "string", "description": "Host alias or user@hostname."},
+                    "command": {"type": "string", "description": "Remote shell command."},
+                    "port": {"type": "integer", "description": "SSH port (default 22)."},
+                    "user": {"type": "string", "description": "Optional SSH username."},
+                    "timeout": {"type": "integer", "description": "Timeout seconds (default 60)."},
+                },
+                "required": ["host", "command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ssh_scp",
+            "description": "Upload or download a file over `scp`.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "local_path": {"type": "string", "description": "Local file path."},
+                    "remote_path": {"type": "string", "description": "Remote file path."},
+                    "host": {"type": "string", "description": "Host alias or user@hostname."},
+                    "direction": {"type": "string", "enum": ["upload", "download"]},
+                    "port": {"type": "integer", "description": "SSH port (default 22)."},
+                    "user": {"type": "string", "description": "Optional SSH username."},
+                },
+                "required": ["local_path", "remote_path", "host"],
             },
         },
     },

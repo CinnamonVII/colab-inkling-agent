@@ -39,6 +39,8 @@ def _list_skill_names() -> list[str]:
 
 
 def build_status_payload(harness: CodingHarness) -> dict[str, Any]:
+    from .memory import list_sessions
+
     return {
         "tier": harness.agent.config.get("tier", "custom"),
         "model": harness.agent.model_name,
@@ -46,10 +48,13 @@ def build_status_payload(harness: CodingHarness) -> dict[str, Any]:
         "context_len": int(harness.agent.config.get("context_len", 32768)),
         "est_tokens": harness.estimated_context_tokens(),
         "mode": harness.mode,
+        "session_id": harness.session_id,
+        "saved_sessions": list_sessions()[:10],
         "workdir": str(harness.workdir),
         "history_len": len(harness.history),
         "edits_count": len(harness.edit_history),
         "todos": get_session_todos(),
+        "last_stats": getattr(harness.agent, "last_stats", {}) or {},
         "agent_stack_sha": AGENT_STACK_CONFIG.last_remote_sha[:8],
         "skills": _list_skill_names(),
         "mcp_servers": [
@@ -189,6 +194,7 @@ def create_web_server(
                         top_p=req.get("top_p"),
                         show_thinking=bool(req.get("show_thinking", True)),
                         max_tool_steps=int(req.get("max_tool_steps", 8)),
+                        images=req.get("images") or None,
                     ):
                         out_q.put({"type": "chunk", "text": text})
                     out_q.put({"type": "done"})

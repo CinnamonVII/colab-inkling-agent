@@ -555,5 +555,170 @@ class TestCustomWebWorkbench(unittest.TestCase):
                 srv.server_close()
 
 
+class TestAdvancedHarnessCapabilities(unittest.TestCase):
+    def setUp(self):
+        self._orig_repo_dir = MEMORY_CONFIG.repo_dir
+
+    def tearDown(self):
+        configure_memory(repo_dir=self._orig_repo_dir)
+        set_harness_hooks(None)
+
+    def test_background_process_lifecycle(self):
+        start_out = execute_tool_call(
+            "bg_start",
+            json.dumps({"command": "python3 -c \"import time; print('bg_ready', flush=True); time.sleep(5)\"", "name": "worker"}),
+        )
+        self.assertIn("OK: Started", start_out)
+        task_id = start_out.split("`")[1]
+        try:
+            import time as _time
+
+            _time.sleep(0.25)
+            logs_out = execute_tool_call("bg_logs", json.dumps({"task_id": task_id, "tail_lines": 20}))
+            self.assertIn("bg_ready", logs_out)
+            status_out = execute_tool_call("bg_status", "{}")
+            self.assertIn(task_id, status_out)
+        finally:
+            stop_out = execute_tool_call("bg_stop", json.dumps({"task_id": task_id}))
+            self.assertIn("Stopped", stop_out)
+
+    def test_ast_code_intel_outline_refs_and_diagnostics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "mod.py"
+            p.write_text(
+                "class Alpha:\n    def run_job(self, count: int) -> int:\n        return count + 1\n\nx = Alpha().run_job(3)\n",
+                encoding="utf-8",
+            )
+            outline = execute_tool_call("code_outline", json.dumps({"path": str(p)}))
+            self.assertIn("class Alpha", outline)
+            self.assertIn("def run_job(self, count) -> int", outline)
+
+            refs = execute_tool_call("code_references", json.dumps({"symbol": "run_job", "directory": tmp}))
+            self.assertIn("[Definitions]", refs)
+            self.assertIn("[References]", refs)
+
+            clean_diag = execute_tool_call("code_diagnostics", json.dumps({"path": tmp}))
+            self.assertIn("0 diagnostics", clean_diag)
+
+            bad = Path(tmp) / "broken.py"
+            bad.write_text("def oops(:\n    pass\n", encoding="utf-8")
+            bad_diag = execute_tool_call("code_diagnostics", json.dumps({"path": str(bad)}))
+            self.assertIn("[syntax]", bad_diag)
+
+    def test_semantic_memory_search_and_session_save_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / ".git").mkdir()
+            configure_memory(repo_dir=tmp_path, auto_sync=False)
+            execute_tool_call("memory_write", json.dumps({"content": "Deploy targets SteamOS handheld via scp.", "topic": "infra", "sync": False}))
+            execute_tool_call("memory_write", json.dumps({"content": "Favorite editor font is JetBrains Mono.", "topic": "prefs", "sync": False}))
+
+            search_res = execute_tool_call("memory_search", json.dumps({"query": "handheld deploy scp"}))
+            self.assertIn("infra.md", search_res)
+            self.assertIn("SteamOS", search_res)
+
+            cfg = {"tier": "L4", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+            h1 = CodingHarness(agent=ToolAgent(cfg, "inkling-2", client=MagicMock()), workdir=tmp_path)
+            h1.history = [{"role": "user", "content": "remember deploy"}, {"role": "assistant", "content": "saved"}]
+            execute_tool_call("todo_write", json.dumps({"todos": [{"title": "Ship v2", "status": "in_progress"}]}))
+            _, saved_msg = h1.handle_command("/save demo_sess")
+            self.assertIn("Saved session `demo_sess`", saved_msg)
+
+            h2 = CodingHarness(agent=ToolAgent(cfg, "inkling-2", client=MagicMock()), workdir=tmp_path)
+            _, res_msg = h2.handle_command("/resume demo_sess")
+            self.assertIn("Resumed `demo_sess`", res_msg)
+            self.assertEqual(len(h2.history), 2)
+            _, todo_out = h2.handle_command("/todo")
+            self.assertIn("Ship v2", todo_out)
+
+    def test_vision_view_image_and_telemetry_and_eval_suite(self):
+        import base64
+
+        png_1x1 = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZkAAAAASUVORK5CYII="
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            img_path = Path(tmp) / "dot.png"
+            img_path.write_bytes(png_1x1)
+
+            round1 = [_make_chunk(tool_calls=[{"index": 0, "id": "v1", "name": "view_image", "arguments": json.dumps({"path": str(img_path)})}])]
+            round2 = [_make_chunk(content="It is a 1x1 pixel image.")]
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.side_effect = [iter(round1), iter(round2)]
+
+            stats = {}
+            yields = list(
+                stream_agent(
+                    mock_client,
+                    "inkling-2",
+                    "Inspect this image",
+                    images=[str(img_path)],
+                    include_memory=False,
+                    stats_out=stats,
+                )
+            )
+            self.assertIn("1x1 pixel", yields[-1])
+            self.assertGreaterEqual(stats["elapsed_s"], 0.0)
+            self.assertGreater(stats["tok_per_s"], 0.0)
+            self.assertGreater(stats["completion_tokens"], 0)
+            # Confirm multimodal image_url was attached in second call's messages
+            second_msgs = mock_client.chat.completions.create.call_args_list[1].kwargs["messages"]
+            has_img_url = any(
+                isinstance(m.get("content"), list)
+                and any(part.get("type") == "image_url" for part in m["content"])
+                for m in second_msgs
+            )
+            self.assertTrue(has_img_url)
+
+            # Eval quick suite verification
+            from inkling_agent.evals import run_eval_suite
+
+            eval_r1 = [_make_chunk(tool_calls=[{"index": 0, "id": "e1", "name": "run_python", "arguments": '{"code": "sum(n for n in range(2,200) if all(n%d for d in range(2,n)))"}'}])]
+            eval_r2 = [_make_chunk(content="The sum is 4227.")]
+            eval_client = MagicMock()
+            eval_client.chat.completions.create.side_effect = [iter(eval_r1), iter(eval_r2)]
+            eval_agent = ToolAgent(
+                {"tier": "L4", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0},
+                "inkling-2",
+                client=eval_client,
+            )
+            score = run_eval_suite(eval_agent, quick=True)
+            self.assertEqual(score["passed"], 1)
+            self.assertEqual(score["total"], 1)
+
+    def test_ssh_hosts_and_exec_uses_ephemeral_key(self):
+        import os
+
+        with patch.dict(
+            os.environ,
+            {
+                "SSH_HOSTS_JSON": json.dumps({"deck": {"host": "192.168.1.50", "user": "deck", "port": 2222}}),
+                "SSH_PRIVATE_KEY": "-----BEGIN OPENSSH PRIVATE KEY-----\\nFAKEKEY\\n-----END OPENSSH PRIVATE KEY-----",
+            },
+        ):
+            hosts_txt = execute_tool_call("ssh_hosts", "{}")
+            self.assertIn("deck (secret SSH_HOSTS_JSON)", hosts_txt)
+            self.assertIn("secret_key=set", hosts_txt)
+
+            captured = {}
+
+            def _fake_run(cmd, **kwargs):
+                captured["cmd"] = cmd
+                idx = cmd.index("-i")
+                key_path = Path(cmd[idx + 1])
+                captured["key_existed_during_call"] = key_path.exists()
+                captured["key_path"] = key_path
+                return types.SimpleNamespace(returncode=0, stdout="steamdeck\n", stderr="")
+
+            with patch("inkling_agent.proc_ssh.subprocess.run", side_effect=_fake_run):
+                res = execute_tool_call("ssh_exec", json.dumps({"host": "deck", "command": "hostname"}))
+
+            self.assertIn("steamdeck", res)
+            self.assertTrue(captured["key_existed_during_call"])
+            self.assertFalse(captured["key_path"].exists())  # Cleaned up immediately after call
+            self.assertIn("deck@192.168.1.50", captured["cmd"])
+            self.assertIn("2222", captured["cmd"])
+
+
 if __name__ == "__main__":
     unittest.main()

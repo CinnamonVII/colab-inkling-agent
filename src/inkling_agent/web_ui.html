@@ -312,7 +312,11 @@
           <button onclick="runCommand('/undo')">/undo</button>
           <button onclick="runCommand('/compact')">/compact</button>
           <button onclick="runCommand('/sync')">/sync</button>
-          <button onclick="runCommand('/status')">/status</button>
+          <button onclick="runCommand('/eval quick')">/eval</button>
+          <button onclick="runCommand('/bg')">/bg</button>
+          <button onclick="runCommand('/ssh')">/ssh</button>
+          <button onclick="runCommand('/sessions')">/sessions</button>
+          <button onclick="runCommand('/resume latest')">/resume</button>
           <button onclick="runCommand('/clear')">/clear</button>
         </div>
       </div>
@@ -351,7 +355,10 @@
           <button class="menu-btn" onclick="document.getElementById('sidebar').classList.toggle('open')">Menu</button>
           <span class="meta" id="topWorkdir">workspace: .</span>
         </div>
-        <div class="meta" id="topSha">agent-stack: -</div>
+        <div style="display:flex;align-items:center;gap:14px;">
+          <span class="meta" id="topTelemetry">speed: -</span>
+          <span class="meta" id="topSha">agent-stack: -</span>
+        </div>
       </header>
 
       <section class="feed" id="feed">
@@ -364,16 +371,19 @@
       <div id="approvalMount"></div>
 
       <footer class="composer-wrap">
+        <div id="imageStrip" class="hints" style="margin-bottom:6px;display:none;"></div>
         <div class="composer">
-          <textarea id="promptInput" placeholder="Ask Inkling 2 to inspect code, edit files, search docs, or type /help... (Enter to send, Shift+Enter for newline)"></textarea>
+          <input type="file" id="imageInput" accept="image/*" multiple style="display:none" />
+          <button onclick="document.getElementById('imageInput').click()" title="Attach image (or paste/drop)">+ Image</button>
+          <textarea id="promptInput" placeholder="Ask Inkling 2 to inspect code, edit files, SSH, paste an image, or type /help..."></textarea>
           <button class="primary" id="sendBtn" onclick="sendCurrent()">Send</button>
           <button class="danger" id="stopBtn" onclick="stopStream()" disabled>Stop</button>
         </div>
         <div class="hints">
-          <span class="hint-link" onclick="insertPrompt('Inspect this directory with glob_files and read_file, plan changes with todo_write, and verify with tests.')">inspect &amp; test</span>
+          <span class="hint-link" onclick="insertPrompt('Use code_outline and code_diagnostics on this workspace, then fix any issues.')">AST &amp; diagnostics</span>
           <span class="hint-link" onclick="insertPrompt('Use mcp_list_tools on context7 and look up latest FastAPI WebSocket docs.')">context7 MCP</span>
+          <span class="hint-link" onclick="runCommand('/eval quick')">/eval</span>
           <span class="hint-link" onclick="runCommand('/skills')">/skills</span>
-          <span class="hint-link" onclick="runCommand('/mcp')">/mcp</span>
           <span class="hint-link" onclick="runCommand('/memory')">/memory</span>
           <span class="hint-link" onclick="runCommand('/help')">/help</span>
         </div>
@@ -384,6 +394,42 @@
   <script>
     let activeController = null;
     let defaultsApplied = false;
+    let attachedImages = [];
+
+    function renderImageStrip() {
+      const strip = document.getElementById("imageStrip");
+      if (!attachedImages.length) {
+        strip.style.display = "none";
+        strip.innerHTML = "";
+        return;
+      }
+      strip.style.display = "flex";
+      strip.innerHTML = attachedImages.map((img, idx) =>
+        `<span class="hint-link" onclick="removeImage(${idx})">[image #${idx + 1}: ${esc(img.name)} ×]</span>`
+      ).join("");
+    }
+
+    function removeImage(idx) {
+      attachedImages.splice(idx, 1);
+      renderImageStrip();
+    }
+
+    function readImageFiles(fileList) {
+      for (const file of fileList || []) {
+        if (!file.type || !file.type.startsWith("image/")) continue;
+        const reader = new FileReader();
+        reader.onload = () => {
+          attachedImages.push({ name: file.name || "pasted.png", dataUrl: reader.result });
+          renderImageStrip();
+        };
+        reader.readAsDataURL(file);
+      }
+    }
+
+    document.getElementById("imageInput").addEventListener("change", (e) => {
+      readImageFiles(e.target.files);
+      e.target.value = "";
+    });
 
     function esc(s) {
       return String(s)
@@ -452,6 +498,10 @@
         document.getElementById("ctxFill").style.width = `${pct}%`;
         document.getElementById("topWorkdir").textContent = `workdir: ${st.workdir}`;
         document.getElementById("topSha").textContent = `agent-stack: ${st.agent_stack_sha || "-"}`;
+        const ls = st.last_stats || {};
+        document.getElementById("topTelemetry").textContent = ls.tok_per_s
+          ? `last: ${ls.tok_per_s} tok/s · TTFT ${ls.ttft_s}s`
+          : "speed: -";
 
         ["auto", "ask", "plan"].forEach(m => {
           document.getElementById(`mode-${m}`).classList.toggle("active", st.mode === m);
@@ -549,7 +599,11 @@
         return;
       }
 
-      appendMsg("user", msg);
+      const imagesToSend = attachedImages.map(i => i.dataUrl);
+      attachedImages = [];
+      renderImageStrip();
+
+      appendMsg("user", msg + (imagesToSend.length ? `\n[+${imagesToSend.length} attached image(s)]` : ""));
       const body = appendMsg("assistant", "");
       const sendBtn = document.getElementById("sendBtn");
       const stopBtn = document.getElementById("stopBtn");
@@ -564,6 +618,7 @@
           signal: activeController.signal,
           body: JSON.stringify({
             message: msg,
+            images: imagesToSend,
             tools_enabled: document.getElementById("optTools").checked,
             show_thinking: document.getElementById("optThinking").checked,
             temperature: parseFloat(document.getElementById("optTemp").value),
@@ -616,6 +671,16 @@
         e.preventDefault();
         sendCurrent();
       }
+    });
+    document.getElementById("promptInput").addEventListener("paste", (e) => {
+      const files = [];
+      for (const item of (e.clipboardData && e.clipboardData.items) || []) {
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+      if (files.length) readImageFiles(files);
     });
 
     refreshStatus();

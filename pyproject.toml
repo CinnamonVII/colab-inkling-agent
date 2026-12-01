@@ -21,6 +21,7 @@ dependencies = [
 [project.scripts]
 inkling = "inkling_agent.harness:main"
 inkling-bootstrap = "inkling_agent.bootstrap:main"
+inkling-eval = "inkling_agent.evals:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

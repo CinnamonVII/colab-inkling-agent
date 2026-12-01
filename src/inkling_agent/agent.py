@@ -12,16 +12,17 @@ from openai import OpenAI
 from .agent_stack import load_skills_index_context, maybe_sync_agent_stack
 from .mcp_hub import MCP_HUB
 from .memory import load_memory_context
-from .tools import TOOL_SCHEMAS, execute_tool_call
+from .tools import TOOL_SCHEMAS, encode_image_data_url, execute_tool_call, pop_pending_images
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an autonomous software engineering and reasoning agent.\n"
-    "Tools: read_file, edit_file (prefer for existing files), write_file, grep_search, glob_files, list_files, "
-    "run_bash, run_python, todo_write, web_search, fetch_url, memory_*, read_skill/list_skills/sync_agent_stack, mcp_*.\n"
+    "Tools: read_file, edit_file (prefer for existing files), write_file, view_image, grep_search, glob_files, list_files, "
+    "code_outline, code_references, code_diagnostics, run_bash, run_python, bg_start/bg_status/bg_logs/bg_stop, "
+    "todo_write, web_search, fetch_url, memory_*, read_skill/list_skills/sync_agent_stack, mcp_*, ssh_*.\n"
     "Rules:\n"
-    "1. Inspect before editing (`read_file` / `grep_search`). Use tools directly instead of narrating what you will do.\n"
-    "2. If a synced skill applies, call `read_skill(name)` first. Use `todo_write` on multi-step changes and verify edits with tests.\n"
-    "3. Base every claim strictly on observed tool outputs."
+    "1. Inspect before editing (`code_outline` / `read_file` / `grep_search`). Use tools directly instead of narrating what you will do.\n"
+    "2. If a synced skill applies, call `read_skill(name)` first. Use `todo_write` on multi-step changes and verify with `code_diagnostics`/tests.\n"
+    "3. Use `bg_*` for servers/watchers and `ssh_*` for remote host commands. Base every claim strictly on observed tool outputs."
 )
 
 _RAW_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -90,6 +91,32 @@ def extract_fallback_tool_calls(text: str, step_idx: int) -> list[dict[str, Any]
     return parsed
 
 
+def _build_user_content(prompt: Any, images: list[str] | None = None) -> Any:
+    text = extract_text(prompt)
+    if not images:
+        return text
+    parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
+    for img in images:
+        if not img:
+            continue
+        data_url = encode_image_data_url(img)
+        parts.append({"type": "image_url", "image_url": {"url": data_url}})
+    return parts if len(parts) > 1 else text
+
+
+def _create_stream(client: Any, req_kwargs: dict[str, Any]):
+    with_usage = dict(req_kwargs)
+    with_usage["stream_options"] = {"include_usage": True}
+    try:
+        return client.chat.completions.create(**with_usage)
+    except TypeError:
+        return client.chat.completions.create(**req_kwargs)
+    except Exception as exc:
+        if "stream_options" in str(exc).lower():
+            return client.chat.completions.create(**req_kwargs)
+        raise
+
+
 def stream_agent(
     client: Any,
     model_name: str,
@@ -105,6 +132,8 @@ def stream_agent(
     include_memory: bool = True,
     tool_executor: Callable[[str, Any], str] | None = None,
     extra_system_context: str = "",
+    images: list[str] | None = None,
+    stats_out: dict[str, Any] | None = None,
 ) -> Iterator[str]:
     """Run a streaming OpenAI tool-calling loop, yielding strictly monotonic cumulative text."""
     maybe_sync_agent_stack()
@@ -124,174 +153,234 @@ def stream_agent(
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": full_system_prompt}]
     messages.extend(normalize_history(history))
-    messages.append({"role": "user", "content": extract_text(prompt)})
+    messages.append({"role": "user", "content": _build_user_content(prompt, images=images)})
 
     exec_fn = tool_executor or execute_tool_call
     transcript_prefix = ""
     steps_limit = max(1, int(max_tool_steps)) if tools_enabled else 1
     last_failed_call: tuple[str, str] | None = None
 
-    for step in range(steps_limit):
-        req_kwargs: dict[str, Any] = {
-            "model": model_name,
-            "messages": messages,
-            "max_tokens": int(max_tokens),
-            "temperature": float(temperature),
-            "top_p": float(top_p),
-            "stream": True,
-        }
-        if tools_enabled:
-            req_kwargs["tools"] = TOOL_SCHEMAS
-            req_kwargs["tool_choice"] = "auto"
+    t0 = time.perf_counter()
+    first_token_t: float | None = None
+    total_chars = 0
+    prompt_tokens = 0
+    completion_tokens = 0
 
-        stream = client.chat.completions.create(**req_kwargs)
+    def _finalize_stats() -> None:
+        if stats_out is None:
+            return
+        elapsed = max(1e-6, time.perf_counter() - t0)
+        ttft = (first_token_t - t0) if first_token_t is not None else elapsed
+        gen_toks = completion_tokens or max(0, total_chars // 4)
+        gen_window = max(1e-6, time.perf_counter() - (first_token_t or t0))
+        stats_out.clear()
+        stats_out.update(
+            {
+                "elapsed_s": round(elapsed, 3),
+                "ttft_s": round(ttft, 3),
+                "prompt_tokens": int(prompt_tokens),
+                "completion_tokens": int(gen_toks),
+                "tok_per_s": round(gen_toks / gen_window, 1) if gen_toks > 0 else 0.0,
+                "usage_exact": completion_tokens > 0,
+            }
+        )
 
+    try:
+        for step in range(steps_limit):
+            req_kwargs: dict[str, Any] = {
+                "model": model_name,
+                "messages": messages,
+                "max_tokens": int(max_tokens),
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "stream": True,
+            }
+            if tools_enabled:
+                req_kwargs["tools"] = TOOL_SCHEMAS
+                req_kwargs["tool_choice"] = "auto"
+
+            stream = _create_stream(client, req_kwargs)
+
+            thinking_buf = ""
+            answer_buf = ""
+            tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+
+            for chunk in stream:
+                usage = getattr(chunk, "usage", None)
+                if usage is not None:
+                    prompt_tokens = max(prompt_tokens, int(getattr(usage, "prompt_tokens", 0) or 0))
+                    completion_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
+
+                if not getattr(chunk, "choices", None):
+                    continue
+                delta = chunk.choices[0].delta
+                reasoning_piece = (
+                    getattr(delta, "reasoning_content", None)
+                    or getattr(delta, "reasoning", None)
+                    or ""
+                )
+                content_piece = getattr(delta, "content", None) or ""
+                tc_deltas = getattr(delta, "tool_calls", None) or []
+
+                if (reasoning_piece or content_piece or tc_deltas) and first_token_t is None:
+                    first_token_t = time.perf_counter()
+
+                if reasoning_piece:
+                    thinking_buf += reasoning_piece
+                    total_chars += len(reasoning_piece)
+                if content_piece:
+                    answer_buf += content_piece
+                    total_chars += len(content_piece)
+
+                for tc in tc_deltas:
+                    idx = tc.index if getattr(tc, "index", None) is not None else 0
+                    entry = tool_calls_by_idx.setdefault(
+                        idx,
+                        {
+                            "id": f"call_{step}_{idx}",
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if getattr(tc, "id", None):
+                        entry["id"] = tc.id
+                    fn = getattr(tc, "function", None)
+                    if fn is not None:
+                        if getattr(fn, "name", None):
+                            entry["function"]["name"] += fn.name
+                        if getattr(fn, "arguments", None):
+                            entry["function"]["arguments"] += fn.arguments
+                            total_chars += len(fn.arguments)
+
+                step_text = _render_step_text(thinking_buf, answer_buf, show_thinking)
+                if step_text:
+                    yield transcript_prefix + step_text
+
+            ordered_tool_calls = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
+            if tools_enabled and not ordered_tool_calls and "<tool_call>" in answer_buf:
+                ordered_tool_calls = extract_fallback_tool_calls(answer_buf, step)
+
+            step_final = _render_step_text(thinking_buf, answer_buf, show_thinking)
+            if step_final:
+                transcript_prefix += step_final
+                if not transcript_prefix.endswith("\n"):
+                    transcript_prefix += "\n"
+
+            if not ordered_tool_calls:
+                if not transcript_prefix:
+                    yield "(no text returned)"
+                return
+
+            assistant_msg = {
+                "role": "assistant",
+                "content": answer_buf or "",
+                "tool_calls": [
+                    {
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {
+                            "name": tc["function"]["name"],
+                            "arguments": tc["function"]["arguments"] or "{}",
+                        },
+                    }
+                    for tc in ordered_tool_calls
+                ],
+            }
+            messages.append(assistant_msg)
+
+            for tc in ordered_tool_calls:
+                fn_name = tc["function"]["name"]
+                raw_args = tc["function"]["arguments"] or "{}"
+                transcript_prefix += f"\n[Tool Call: `{fn_name}`]\nArgs: `{raw_args}`\n"
+                yield transcript_prefix
+
+                tool_output = exec_fn(fn_name, raw_args)
+                sig = (fn_name, raw_args.strip())
+                if tool_output.startswith("ERROR"):
+                    if last_failed_call == sig:
+                        tool_output += (
+                            "\n[Loop Guard] You repeated the exact same failing call twice. "
+                            "Inspect inputs with `read_file`/`grep_search` or change strategy."
+                        )
+                    last_failed_call = sig
+                else:
+                    last_failed_call = None
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "name": fn_name,
+                        "content": tool_output,
+                    }
+                )
+
+                preview = (
+                    tool_output
+                    if len(tool_output) <= 1200
+                    else tool_output[:1200] + "\n... [preview truncated]"
+                )
+                transcript_prefix += f"[Tool Result]\n```text\n{preview}\n```\n\n"
+                yield transcript_prefix
+
+            attached_imgs = pop_pending_images()
+            if attached_imgs:
+                img_parts: list[dict[str, Any]] = [
+                    {"type": "text", "text": "Attached image(s) opened via view_image:"}
+                ]
+                for data_url in attached_imgs:
+                    img_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+                messages.append({"role": "user", "content": img_parts})
+
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    "Tool step budget reached. Provide your final answer now using only the tool results already observed."
+                ),
+            }
+        )
+        final_stream = _create_stream(
+            client,
+            {
+                "model": model_name,
+                "messages": messages,
+                "max_tokens": int(max_tokens),
+                "temperature": float(temperature),
+                "top_p": float(top_p),
+                "stream": True,
+            },
+        )
         thinking_buf = ""
         answer_buf = ""
-        tool_calls_by_idx: dict[int, dict[str, Any]] = {}
-
-        for chunk in stream:
+        for chunk in final_stream:
+            usage = getattr(chunk, "usage", None)
+            if usage is not None:
+                completion_tokens += int(getattr(usage, "completion_tokens", 0) or 0)
             if not getattr(chunk, "choices", None):
                 continue
             delta = chunk.choices[0].delta
-            reasoning_piece = (
-                getattr(delta, "reasoning_content", None)
-                or getattr(delta, "reasoning", None)
-                or ""
-            )
-            content_piece = getattr(delta, "content", None) or ""
-            tc_deltas = getattr(delta, "tool_calls", None) or []
-
-            if reasoning_piece:
-                thinking_buf += reasoning_piece
-            if content_piece:
-                answer_buf += content_piece
-
-            for tc in tc_deltas:
-                idx = tc.index if getattr(tc, "index", None) is not None else 0
-                entry = tool_calls_by_idx.setdefault(
-                    idx,
-                    {
-                        "id": f"call_{step}_{idx}",
-                        "type": "function",
-                        "function": {"name": "", "arguments": ""},
-                    },
-                )
-                if getattr(tc, "id", None):
-                    entry["id"] = tc.id
-                fn = getattr(tc, "function", None)
-                if fn is not None:
-                    if getattr(fn, "name", None):
-                        entry["function"]["name"] += fn.name
-                    if getattr(fn, "arguments", None):
-                        entry["function"]["arguments"] += fn.arguments
-
+            r_piece = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None) or ""
+            c_piece = getattr(delta, "content", None) or ""
+            if (r_piece or c_piece) and first_token_t is None:
+                first_token_t = time.perf_counter()
+            thinking_buf += r_piece
+            answer_buf += c_piece
+            total_chars += len(r_piece) + len(c_piece)
             step_text = _render_step_text(thinking_buf, answer_buf, show_thinking)
             if step_text:
                 yield transcript_prefix + step_text
-
-        ordered_tool_calls = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
-        if tools_enabled and not ordered_tool_calls and "<tool_call>" in answer_buf:
-            ordered_tool_calls = extract_fallback_tool_calls(answer_buf, step)
-
-        step_final = _render_step_text(thinking_buf, answer_buf, show_thinking)
-        if step_final:
-            transcript_prefix += step_final
-            if not transcript_prefix.endswith("\n"):
-                transcript_prefix += "\n"
-
-        if not ordered_tool_calls:
-            if not transcript_prefix:
-                yield "(no text returned)"
-            return
-
-        assistant_msg = {
-            "role": "assistant",
-            "content": answer_buf or "",
-            "tool_calls": [
-                {
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {
-                        "name": tc["function"]["name"],
-                        "arguments": tc["function"]["arguments"] or "{}",
-                    },
-                }
-                for tc in ordered_tool_calls
-            ],
-        }
-        messages.append(assistant_msg)
-
-        for tc in ordered_tool_calls:
-            fn_name = tc["function"]["name"]
-            raw_args = tc["function"]["arguments"] or "{}"
-            transcript_prefix += f"\n[Tool Call: `{fn_name}`]\nArgs: `{raw_args}`\n"
-            yield transcript_prefix
-
-            tool_output = exec_fn(fn_name, raw_args)
-            sig = (fn_name, raw_args.strip())
-            if tool_output.startswith("ERROR"):
-                if last_failed_call == sig:
-                    tool_output += (
-                        "\n[Loop Guard] You repeated the exact same failing call twice. "
-                        "Inspect inputs with `read_file`/`grep_search` or change strategy."
-                    )
-                last_failed_call = sig
-            else:
-                last_failed_call = None
-
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc["id"],
-                    "name": fn_name,
-                    "content": tool_output,
-                }
-            )
-
-            preview = (
-                tool_output
-                if len(tool_output) <= 1200
-                else tool_output[:1200] + "\n... [preview truncated]"
-            )
-            transcript_prefix += f"[Tool Result]\n```text\n{preview}\n```\n\n"
-            yield transcript_prefix
-
-    messages.append(
-        {
-            "role": "user",
-            "content": (
-                "Tool step budget reached. Provide your final answer now using only the tool results already observed."
-            ),
-        }
-    )
-    final_stream = client.chat.completions.create(
-        model=model_name,
-        messages=messages,
-        max_tokens=int(max_tokens),
-        temperature=float(temperature),
-        top_p=float(top_p),
-        stream=True,
-    )
-    thinking_buf = ""
-    answer_buf = ""
-    for chunk in final_stream:
-        if not getattr(chunk, "choices", None):
-            continue
-        delta = chunk.choices[0].delta
-        thinking_buf += (
-            getattr(delta, "reasoning_content", None)
-            or getattr(delta, "reasoning", None)
-            or ""
-        )
-        answer_buf += getattr(delta, "content", None) or ""
-        step_text = _render_step_text(thinking_buf, answer_buf, show_thinking)
-        if step_text:
-            yield transcript_prefix + step_text
+    finally:
+        _finalize_stats()
 
 
 def ask_agent(client: Any, model_name: str, prompt: str, **kwargs) -> str:
     """Stream agent output incrementally to stdout and return the full transcript."""
+    stats: dict[str, Any] = {}
+    if "stats_out" not in kwargs:
+        kwargs["stats_out"] = stats
+    else:
+        stats = kwargs["stats_out"]
     t0 = time.perf_counter()
     printed_len = 0
     full_text = ""
@@ -300,8 +389,11 @@ def ask_agent(client: Any, model_name: str, prompt: str, **kwargs) -> str:
         if delta:
             print(delta, end="", flush=True)
             printed_len = len(full_text)
-    elapsed = time.perf_counter() - t0
-    print(f"\n\n--- Completed in {elapsed:.1f}s ---")
+    elapsed = stats.get("elapsed_s", time.perf_counter() - t0)
+    ttft = stats.get("ttft_s", elapsed)
+    tps = stats.get("tok_per_s", 0.0)
+    toks = stats.get("completion_tokens", 0)
+    print(f"\n\n--- Completed in {elapsed:.1f}s | TTFT {ttft:.2f}s | {toks} tok ({tps:.1f} tok/s) ---")
     return full_text
 
 
@@ -312,6 +404,7 @@ class ToolAgent:
         self.config = config
         self.model_name = model_name
         self.client = client or OpenAI(base_url=config["api_base_url"], api_key="colab-local")
+        self.last_stats: dict[str, Any] = {}
 
     def _with_sampling_defaults(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         merged = dict(kwargs)
@@ -319,6 +412,8 @@ class ToolAgent:
             merged["temperature"] = float(self.config["default_temp"])
         if merged.get("top_p") is None:
             merged["top_p"] = float(self.config["default_top_p"])
+        if merged.get("stats_out") is None:
+            merged["stats_out"] = self.last_stats
         return merged
 
     def stream(self, prompt: Any, history: Any = None, **kwargs) -> Iterator[str]:

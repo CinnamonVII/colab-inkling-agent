@@ -103,6 +103,8 @@ def build_server_command(config: dict) -> tuple[list[str], str, dict[str, str] |
             str(ctx_len),
             "--jinja",
         ]
+        if config.get("enable_vision") is False:
+            cmd.append("--no-mmproj")
         return cmd, f"http://127.0.0.1:{port}/health", None
 
     if backend == "vllm":

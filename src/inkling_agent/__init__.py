@@ -9,12 +9,26 @@ from .agent_stack import (
 )
 from .bootstrap import bootstrap_setup, run_all
 from .config import detect_gpu_and_tier, resolve_tier_config
+from .evals import run_eval_suite
 from .harness import CodingHarness, run_cli
 from .mcp_hub import MCP_HUB, tool_mcp_call, tool_mcp_list_servers, tool_mcp_list_tools
-from .memory import configure_memory, load_memory_context, memory_list, memory_read, memory_sync, memory_write
+from .memory import (
+    configure_memory,
+    list_sessions,
+    load_memory_context,
+    load_session,
+    memory_list,
+    memory_read,
+    memory_search,
+    memory_sync,
+    memory_write,
+    save_session,
+)
+from .proc_ssh import BG_MANAGER
 from .tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call
 
 __all__ = [
+    "BG_MANAGER",
     "CodingHarness",
     "DEFAULT_SYSTEM_PROMPT",
     "MCP_HUB",
@@ -27,16 +41,21 @@ __all__ = [
     "configure_memory",
     "detect_gpu_and_tier",
     "execute_tool_call",
+    "list_sessions",
     "load_memory_context",
+    "load_session",
     "load_skills_index_context",
     "maybe_sync_agent_stack",
     "memory_list",
     "memory_read",
+    "memory_search",
     "memory_sync",
     "memory_write",
     "resolve_tier_config",
     "run_all",
     "run_cli",
+    "run_eval_suite",
+    "save_session",
     "stream_agent",
     "sync_agent_stack",
     "tool_mcp_call",
