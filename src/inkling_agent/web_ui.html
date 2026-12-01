@@ -300,7 +300,8 @@
     }
 
     .thinking-block,
-    .tool-result-block {
+    .tool-result-block,
+    .compact-block {
       background: var(--shade-0);
       padding: 12px 14px;
     }
@@ -312,6 +313,20 @@
       color: var(--ink-dim);
       cursor: pointer;
       user-select: none;
+    }
+
+    .compact-block summary {
+      font-size: var(--size-label);
+      font-weight: 700;
+      color: var(--accent);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .compact-body {
+      margin-top: 10px;
+      max-height: 420px;
+      overflow-y: auto;
     }
 
     .thinking-scroll {
@@ -628,6 +643,8 @@
   <script>
     let activeController = null;
     let defaultsApplied = false;
+    let feedHydrated = false;
+    let busyTimer = null;
     let attachedImages = [];
     let lastBaseTokens = 0;
     let lastContextLen = 32768;
@@ -841,11 +858,17 @@
         toolCallMatch.lastIndex = pos;
         const toolHit = toolCallMatch.exec(src);
         const resIdx = src.indexOf("[Tool Result]\n```text\n", pos);
+        const cmpMatch = /\[Compacted Summary(?:: ([^\n\]]+))?\]\n/g;
+        cmpMatch.lastIndex = pos;
+        const cmpHit = cmpMatch.exec(src);
+        const sessionCmpIdx = src.indexOf("[COMPACTED SESSION SUMMARY]\n", pos);
 
         const candidates = [];
         if (thinkStart !== -1) candidates.push({ idx: thinkStart, kind: "thinking" });
         if (toolHit) candidates.push({ idx: toolHit.index, kind: "tool_call", hit: toolHit });
         if (resIdx !== -1) candidates.push({ idx: resIdx, kind: "tool_result" });
+        if (cmpHit) candidates.push({ idx: cmpHit.index, kind: "compact", hit: cmpHit });
+        if (sessionCmpIdx !== -1) candidates.push({ idx: sessionCmpIdx, kind: "session_compact" });
 
         if (!candidates.length) {
           const tail = src.slice(pos).trim();
@@ -884,6 +907,21 @@
             blocks.push({ kind: "tool_result", content: src.slice(bodyStart, endIdx) });
             pos = endIdx + "\n```".length;
           }
+        } else if (next.kind === "compact") {
+          const bodyStart = next.hit.index + next.hit[0].length;
+          const endIdx = src.indexOf("\n[/Compacted Summary]", bodyStart);
+          const header = (next.hit[1] || "").trim();
+          if (endIdx === -1) {
+            blocks.push({ kind: "compact", header, content: src.slice(bodyStart), closed: false });
+            pos = src.length;
+          } else {
+            blocks.push({ kind: "compact", header, content: src.slice(bodyStart, endIdx), closed: true });
+            pos = endIdx + "\n[/Compacted Summary]".length;
+          }
+        } else if (next.kind === "session_compact") {
+          const bodyStart = next.idx + "[COMPACTED SESSION SUMMARY]\n".length;
+          blocks.push({ kind: "compact", header: "Compacted Session Summary", content: src.slice(bodyStart), closed: true });
+          pos = src.length;
         }
       }
 
@@ -902,6 +940,12 @@
         return last.closed
           ? "Finished thinking, preparing next step..."
           : `Thinking (${last.content.length} chars)...`;
+      }
+      if (last.kind === "compact") {
+        if (last.closed) return "Compaction complete, continuing...";
+        return last.content.length
+          ? `Compacting context (${last.content.length} chars)...`
+          : (last.header || "Compacting older messages...");
       }
       if (last.kind === "tool_call") {
         return `Running tool: ${last.name}...`;
@@ -1005,6 +1049,40 @@
           if (pre.textContent !== blk.content) {
             pre.textContent = blk.content;
           }
+        } else if (blk.kind === "compact") {
+          if (!node || node.dataset.kind !== "compact") {
+            const details = document.createElement("details");
+            details.className = "compact-block";
+            details.dataset.kind = "compact";
+            details.open = true;
+
+            const summary = document.createElement("summary");
+            summary.addEventListener("click", () => {
+              details.dataset.userToggled = "1";
+            });
+            const body = document.createElement("div");
+            body.className = "answer-block compact-body";
+            details.appendChild(summary);
+            details.appendChild(body);
+
+            if (node) container.replaceChild(details, node);
+            else container.appendChild(details);
+            node = details;
+          }
+          const summary = node.firstElementChild;
+          const body = node.lastElementChild;
+          const headerText = blk.header || (blk.closed ? "Compacted Summary" : "Compacting context...");
+          if (summary.textContent !== headerText) {
+            summary.textContent = headerText;
+          }
+          const contentText = (blk.content || "").trim() || (blk.closed ? "(empty summary)" : "Summarizing older conversation turns...");
+          if (body.dataset.raw !== contentText) {
+            body.dataset.raw = contentText;
+            body.innerHTML = formatInlineText(contentText);
+          }
+          if (!blk.closed && node.open) {
+            body.scrollTop = body.scrollHeight;
+          }
         } else {
           if (!node || node.dataset.kind !== "text") {
             node = document.createElement("div");
@@ -1078,7 +1156,46 @@
       e.target.value = "";
     });
 
-    async function refreshStatus() {
+    function resetFeedToIntro() {
+      const feed = document.getElementById("feed");
+      feed.innerHTML = "";
+      appendMsg(
+        "System",
+        "Ready. Enter a coding task, paste or attach an image, or run a slash command (`/help`, `/mode ask`, `/diff`, `/undo`, `/compact`)."
+      );
+    }
+
+    function syncFeedFromServer(messages, forceRebuild) {
+      const feed = document.getElementById("feed");
+      if (!messages || !messages.length) {
+        if (forceRebuild) resetFeedToIntro();
+        feedHydrated = true;
+        return null;
+      }
+
+      if (forceRebuild || !feedHydrated || feed.children.length !== messages.length) {
+        feed.innerHTML = "";
+        let lastStack = null;
+        for (const m of messages) {
+          lastStack = appendMsg(m.role || "assistant", m.text || "");
+        }
+        feedHydrated = true;
+        feed.scrollTop = feed.scrollHeight;
+        return lastStack;
+      }
+
+      const lastWrap = feed.lastElementChild;
+      const lastStack = lastWrap ? lastWrap.querySelector(".step-stack") : null;
+      const lastMsg = messages[messages.length - 1];
+      if (lastStack && lastMsg) {
+        const blocks = renderStackedBlocks(lastStack, lastMsg.text || "");
+        feed.scrollTop = feed.scrollHeight;
+        return { stack: lastStack, blocks };
+      }
+      return null;
+    }
+
+    async function refreshStatus(forceFeedRebuild = false) {
       try {
         const res = await fetch("/api/status");
         const st = await res.json();
@@ -1091,9 +1208,13 @@
         document.getElementById("topWorkdir").textContent = `workdir: ${st.workdir}`;
         document.getElementById("topSha").textContent = `agent-stack: ${st.agent_stack_sha || "not synced"}`;
         const ls = st.last_stats || {};
-        document.getElementById("topTelemetry").textContent = ls.tok_per_s
-          ? `last: ${ls.tok_per_s} tok/s, TTFT ${ls.ttft_s}s`
-          : "speed: ready";
+        if (st.is_busy && st.live_tok_per_s) {
+          document.getElementById("topTelemetry").textContent = `live: ${st.live_tok_per_s} tok/s`;
+        } else if (ls.tok_per_s) {
+          document.getElementById("topTelemetry").textContent = `last: ${ls.tok_per_s} tok/s, TTFT ${ls.ttft_s}s`;
+        } else {
+          document.getElementById("topTelemetry").textContent = "speed: ready";
+        }
 
         ["auto", "ask", "plan"].forEach(m => {
           const btn = document.getElementById(`mode-${m}`);
@@ -1127,6 +1248,26 @@
           document.getElementById("optTopP").value = st.default_top_p;
           defaultsApplied = true;
         }
+
+        if (!activeController) {
+          const synced = syncFeedFromServer(st.messages || [], forceFeedRebuild);
+          if (st.pending_approval) {
+            showApproval(st.pending_approval);
+            setActivityStatus(`Waiting for approval: ${st.pending_approval.tool}`);
+          } else {
+            document.getElementById("approvalMount").innerHTML = "";
+            if (st.is_busy && synced && synced.blocks) {
+              setActivityStatus(deriveActivityReport(synced.blocks));
+            } else if (!st.is_busy) {
+              setActivityStatus("Ready");
+            }
+          }
+          document.getElementById("sendBtn").disabled = Boolean(st.is_busy);
+          if (st.is_busy) {
+            clearTimeout(busyTimer);
+            busyTimer = setTimeout(() => refreshStatus(false), 600);
+          }
+        }
       } catch (e) {
         console.error(e);
       }
@@ -1143,6 +1284,21 @@
     }
 
     async function runCommand(cmdText) {
+      const cmdVerb = cmdText.trim().split(/\s+/)[0].toLowerCase();
+      if (cmdVerb === "/compact") {
+        await streamChatRequest(cmdText, []);
+        return;
+      }
+      if (cmdVerb === "/clear" || cmdVerb === "/resume") {
+        setActivityStatus(`Running ${cmdVerb}...`);
+        await fetch("/api/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command: cmdText }),
+        });
+        await refreshStatus(true);
+        return;
+      }
       appendMsg("user", cmdText);
       const stack = appendMsg("harness", "Running command...");
       const res = await fetch("/api/command", {
@@ -1154,7 +1310,7 @@
       renderStackedBlocks(stack, data.output || "(ok)");
       const feed = document.getElementById("feed");
       feed.scrollTop = feed.scrollHeight;
-      await refreshStatus();
+      await refreshStatus(false);
     }
 
     function showApproval(req) {
@@ -1203,6 +1359,10 @@
       attachedImages = [];
       renderImageStrip();
 
+      await streamChatRequest(msg || "Describe the attached image(s).", imagesToSend);
+    }
+
+    async function streamChatRequest(msg, imagesToSend) {
       appendMsg("user", msg + (imagesToSend.length ? `\n[Attached ${imagesToSend.length} image(s)]` : ""));
       const stack = appendMsg("assistant", "");
       const sendBtn = document.getElementById("sendBtn");
@@ -1218,7 +1378,7 @@
           headers: { "Content-Type": "application/json" },
           signal: activeController.signal,
           body: JSON.stringify({
-            message: msg || "Describe the attached image(s).",
+            message: msg,
             images: imagesToSend,
             tools_enabled: document.getElementById("optTools").checked,
             show_thinking: document.getElementById("optThinking").checked,

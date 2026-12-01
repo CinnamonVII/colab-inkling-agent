@@ -84,7 +84,29 @@ def create_web_server(
     active_harness = harness or CodingHarness(agent=agent, mode="auto")
     pending_approvals: dict[str, tuple[threading.Event, list[str]]] = {}
     approval_lock = threading.Lock()
+    state_lock = threading.Lock()
+    display_log: list[dict[str, str]] = [
+        {"role": m.get("role", "assistant"), "text": m.get("content", "")}
+        for m in active_harness.history
+    ]
+    live_state: dict[str, Any] = {
+        "is_busy": False,
+        "est_tokens": None,
+        "live_tok_per_s": 0.0,
+        "pending_approval": None,
+    }
     html_bytes = _HTML_PATH.read_bytes()
+
+    def _current_status() -> dict[str, Any]:
+        payload = build_status_payload(active_harness)
+        with state_lock:
+            payload["messages"] = [dict(m) for m in display_log]
+            payload["is_busy"] = bool(live_state["is_busy"])
+            payload["live_tok_per_s"] = live_state["live_tok_per_s"]
+            payload["pending_approval"] = live_state["pending_approval"]
+            if live_state["is_busy"] and live_state["est_tokens"] is not None:
+                payload["est_tokens"] = live_state["est_tokens"]
+        return payload
 
     class WorkbenchHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -138,7 +160,7 @@ def create_web_server(
             if path == "/" or path == "/index.html":
                 self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes, head_only=head_only)
             elif path == "/api/status":
-                self._send_json(HTTPStatus.OK, build_status_payload(active_harness), head_only=head_only)
+                self._send_json(HTTPStatus.OK, _current_status(), head_only=head_only)
             elif path == "/favicon.ico":
                 self._send_bytes(HTTPStatus.NO_CONTENT, "image/x-icon", b"", head_only=True)
             else:
@@ -155,12 +177,25 @@ def create_web_server(
             if path == "/api/command":
                 cmd = str(req.get("command", ""))
                 should_exit, output = active_harness.handle_command(cmd)
+                cmd_name = cmd.strip().split(maxsplit=1)[0].lower() if cmd.strip() else ""
+                with state_lock:
+                    if cmd_name == "/clear":
+                        display_log.clear()
+                    elif cmd_name == "/resume":
+                        display_log[:] = [
+                            {"role": m.get("role", "assistant"), "text": m.get("content", "")}
+                            for m in active_harness.history
+                        ]
+                        display_log.append({"role": "harness", "text": output})
+                    else:
+                        display_log.append({"role": "user", "text": cmd})
+                        display_log.append({"role": "harness", "text": output})
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "exit": should_exit,
                         "output": output,
-                        "status": build_status_payload(active_harness),
+                        "status": _current_status(),
                     },
                 )
                 return
@@ -192,16 +227,17 @@ def create_web_server(
                 req_id = uuid.uuid4().hex[:10]
                 ev = threading.Event()
                 box: list[str] = []
+                approval_payload = {
+                    "type": "approval",
+                    "id": req_id,
+                    "tool": fn_name,
+                    "args": raw_args[:400],
+                }
                 with approval_lock:
                     pending_approvals[req_id] = (ev, box)
-                out_q.put(
-                    {
-                        "type": "approval",
-                        "id": req_id,
-                        "tool": fn_name,
-                        "args": raw_args[:400],
-                    }
-                )
+                with state_lock:
+                    live_state["pending_approval"] = approval_payload
+                out_q.put(approval_payload)
                 try:
                     if ev.wait(timeout=120):
                         return box[0] if box else "n"
@@ -209,15 +245,30 @@ def create_web_server(
                 finally:
                     with approval_lock:
                         pending_approvals.pop(req_id, None)
+                    with state_lock:
+                        live_state["pending_approval"] = None
 
             def _worker() -> None:
                 orig_cb = active_harness.approval_cb
                 active_harness.approval_cb = _web_approval
                 user_msg = str(req.get("message", ""))
+                images_in = req.get("images") or None
+                is_compact_cmd = user_msg.strip().lower().startswith("/compact")
+                user_display = user_msg + (f"\n[Attached {len(images_in)} image(s)]" if images_in else "")
                 ctx_len = int(active_harness.agent.config.get("context_len", 32768))
-                base_tokens = active_harness.estimated_context_tokens() + (len(user_msg) // 4)
+                extra_user_toks = 0 if is_compact_cmd else (len(user_msg) // 4)
+                base_tokens = active_harness.estimated_context_tokens() + extra_user_toks
                 compacted_rechecked = False
                 t_stream = time.perf_counter()
+
+                with state_lock:
+                    display_log.append({"role": "user", "text": user_display})
+                    assistant_entry = {"role": "assistant", "text": ""}
+                    display_log.append(assistant_entry)
+                    live_state["is_busy"] = True
+                    live_state["est_tokens"] = base_tokens
+                    live_state["live_tok_per_s"] = 0.0
+
                 try:
                     for text in active_harness.stream_turn(
                         user_input=user_msg,
@@ -228,27 +279,42 @@ def create_web_server(
                         top_p=req.get("top_p"),
                         show_thinking=bool(req.get("show_thinking", True)),
                         max_tool_steps=int(req.get("max_tool_steps", 8)),
-                        images=req.get("images") or None,
+                        images=images_in,
                     ):
-                        if not compacted_rechecked and text.startswith("[Auto-Compact:"):
-                            base_tokens = active_harness.estimated_context_tokens() + (len(user_msg) // 4)
+                        if not compacted_rechecked and (
+                            "[/Compacted Summary]" in text or text.startswith("[Auto-Compact:")
+                        ):
+                            base_tokens = active_harness.estimated_context_tokens() + extra_user_toks
                             compacted_rechecked = True
                         gen_toks = len(text) // 4
                         elapsed = max(0.05, time.perf_counter() - t_stream)
+                        est_now = base_tokens if (is_compact_cmd and compacted_rechecked) else (base_tokens + gen_toks)
+                        tps_now = round(gen_toks / elapsed, 1) if gen_toks > 0 else 0.0
+                        with state_lock:
+                            assistant_entry["text"] = text
+                            live_state["est_tokens"] = est_now
+                            live_state["live_tok_per_s"] = tps_now
                         out_q.put(
                             {
                                 "type": "chunk",
                                 "text": text,
-                                "est_tokens": base_tokens + gen_toks,
+                                "est_tokens": est_now,
                                 "context_len": ctx_len,
-                                "live_tok_per_s": round(gen_toks / elapsed, 1) if gen_toks > 0 else 0.0,
+                                "live_tok_per_s": tps_now,
                             }
                         )
                     out_q.put({"type": "done"})
                 except Exception as exc:
+                    err_txt = f"ERROR: {exc}"
+                    with state_lock:
+                        assistant_entry["text"] = err_txt
                     out_q.put({"type": "error", "error": str(exc)})
                 finally:
                     active_harness.approval_cb = orig_cb
+                    with state_lock:
+                        live_state["is_busy"] = False
+                        live_state["est_tokens"] = None
+                        live_state["pending_approval"] = None
                     out_q.put(None)
 
             threading.Thread(target=_worker, daemon=True).start()

@@ -195,13 +195,20 @@ class CodingHarness:
         msgs.extend(self.history)
         return estimate_tokens(msgs)
 
-    def compact_history(self, focus: str = "") -> str:
-        """Summarize older turns via the active model while keeping the latest 2 turns verbatim."""
+    def stream_compact_history(
+        self,
+        focus: str = "",
+        show_thinking: bool = True,
+        auto: bool = False,
+    ) -> Iterator[str]:
+        """Stream context compaction output, update history, and yield the final summary."""
         if len(self.history) <= 4:
-            return "Nothing to compact yet (4 or fewer messages in history)."
+            yield "Nothing to compact yet (4 or fewer messages in history)."
+            return
 
         older = self.history[:-4]
         recent = self.history[-4:]
+        before_tokens = self.estimated_context_tokens()
         convo_text = "\n\n".join(f"[{m['role'].upper()}]\n{m['content'][:2000]}" for m in older)
         focus_note = f"\nFocus especially on: {focus}" if focus.strip() else ""
         prompt = (
@@ -209,7 +216,12 @@ class CodingHarness:
             "Preserve: key user goals, exact file paths/symbols changed, command/test outcomes, errors, and open next steps."
             f"{focus_note}\n\n{convo_text[:18000]}"
         )
-        summary_text = ""
+        prefix = "Auto-Compact: " if auto else ""
+        pending_hdr = f"{prefix}Compacting {len(older)} older messages (~{before_tokens} est. tokens)..."
+        yield f"[Compacted Summary: {pending_hdr}]\n"
+
+        thinking_buf = ""
+        summary_buf = ""
         try:
             resp = self.agent.client.chat.completions.create(
                 model=self.agent.model_name,
@@ -219,24 +231,62 @@ class CodingHarness:
                 ],
                 max_tokens=768,
                 temperature=0.2,
-                stream=False,
+                stream=True,
             )
-            summary_text = (resp.choices[0].message.content or "").strip()
+            if hasattr(resp, "choices"):
+                msg0 = resp.choices[0].message
+                thinking_buf = (getattr(msg0, "reasoning_content", None) or "").strip()
+                summary_buf = (getattr(msg0, "content", None) or "").strip()
+            else:
+                for chunk in resp:
+                    if not getattr(chunk, "choices", None):
+                        continue
+                    delta = chunk.choices[0].delta
+                    r_piece = (
+                        getattr(delta, "reasoning_content", None)
+                        or getattr(delta, "reasoning", None)
+                        or ""
+                    )
+                    c_piece = getattr(delta, "content", None) or ""
+                    if r_piece:
+                        thinking_buf += r_piece
+                    if c_piece:
+                        summary_buf += c_piece
+                    if r_piece or c_piece:
+                        think_part = (
+                            f"[Thinking]\n{thinking_buf}"
+                            + ("\n[/Thinking]\n\n" if summary_buf else "")
+                            if (show_thinking and thinking_buf)
+                            else ""
+                        )
+                        if summary_buf:
+                            yield f"{think_part}[Compacted Summary: {pending_hdr}]\n{summary_buf}"
+                        elif think_part:
+                            yield think_part
         except Exception:
-            summary_text = ""
+            summary_buf = ""
 
+        summary_text = summary_buf.strip()
         if not summary_text:
             lines = [f"- {m['role']}: {m['content'].splitlines()[0][:140]}" for m in older if m["content"].strip()]
             summary_text = "\n".join(lines[:12]) or "(compacted prior conversation)"
 
-        before_tokens = self.estimated_context_tokens()
         self.history = [
             {"role": "assistant", "content": f"[COMPACTED SESSION SUMMARY]\n{summary_text}"},
             *recent,
         ]
         self._preserve_compacted_history = True
         after_tokens = self.estimated_context_tokens()
-        return f"Compacted {len(older)} older messages (~{before_tokens} -> ~{after_tokens} est. tokens)."
+        stats_hdr = f"{prefix}Compacted {len(older)} older messages (~{before_tokens} -> ~{after_tokens} est. tokens)."
+        think_final = f"[Thinking]\n{thinking_buf}\n[/Thinking]\n\n" if (show_thinking and thinking_buf) else ""
+        yield f"{think_final}[Compacted Summary: {stats_hdr}]\n{summary_text}\n[/Compacted Summary]"
+
+    def compact_history(self, focus: str = "") -> str:
+        """Summarize older turns via the active model while keeping the latest 2 turns verbatim."""
+        out = ""
+        for chunk in self.stream_compact_history(focus=focus, show_thinking=False):
+            out = chunk
+        return out
 
     def format_diff(self) -> str:
         """Show unified diffs for session file changes plus `git status --short` if inside a git repo."""
@@ -419,6 +469,17 @@ class CodingHarness:
         self.bind_hooks()
         text_in = extract_text(user_input).strip()
         if text_in.startswith("/"):
+            cmd_parts = text_in.split(maxsplit=1)
+            if cmd_parts[0].lower() == "/compact":
+                focus_arg = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
+                for compact_chunk in self.stream_compact_history(focus=focus_arg, show_thinking=show_thinking):
+                    yield compact_chunk
+                if self.auto_save_sessions:
+                    try:
+                        self._save_current_session()
+                    except Exception:
+                        pass
+                return
             _, out = self.handle_command(text_in)
             yield out
             return
@@ -434,9 +495,9 @@ class CodingHarness:
         ctx_limit = int(self.agent.config.get("context_len", 32768))
         prefix_notice = ""
         if len(self.history) > 4 and self.estimated_context_tokens() >= int(ctx_limit * self.auto_compact_ratio):
-            compact_msg = self.compact_history()
-            prefix_notice = f"[Auto-Compact: {compact_msg}]\n\n"
-            yield prefix_notice
+            for compact_chunk in self.stream_compact_history(show_thinking=show_thinking, auto=True):
+                prefix_notice = f"{compact_chunk}\n\n"
+                yield prefix_notice
 
         final_step_text = ""
         for chunk_text in self.agent.stream(

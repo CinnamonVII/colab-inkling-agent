@@ -463,8 +463,30 @@ class TestCodingHarnessAndSurgicalTools(unittest.TestCase):
             )
             _, cmp_out = harness.handle_command("/compact")
             self.assertIn("Compacted 4 older messages", cmp_out)
+            self.assertIn("Summarized prior work.", cmp_out)
+            self.assertIn("[Compacted Summary:", cmp_out)
             self.assertEqual(len(harness.history), 5)
             self.assertIn("[COMPACTED SESSION SUMMARY]", harness.history[0]["content"])
+
+            # Streaming /compact yields live chunks and exposes full summary output
+            harness.history = [
+                {"role": "user", "content": f"turn {i} " + ("y" * 240)}
+                if i % 2 == 0
+                else {"role": "assistant", "content": f"reply {i}"}
+                for i in range(6)
+            ]
+            mock_client.chat.completions.create.return_value = iter([
+                _make_chunk(reasoning="Reviewing prior edits"),
+                _make_chunk(content="- Kept goal A\n"),
+                _make_chunk(content="- Updated x.py"),
+            ])
+            streamed_compact = list(harness.stream_turn("/compact focus on edits"))
+            self.assertGreaterEqual(len(streamed_compact), 3)
+            self.assertIn("[Thinking]", streamed_compact[-1])
+            self.assertIn("- Kept goal A", streamed_compact[-1])
+            self.assertIn("[/Compacted Summary]", streamed_compact[-1])
+            self.assertEqual(len(harness.history), 5)
+            self.assertIn("- Kept goal A\n- Updated x.py", harness.history[0]["content"])
 
     def test_loop_guard_flags_repeated_failing_tool_call(self):
         round1 = [_make_chunk(tool_calls=[{"index": 0, "id": "tc1", "name": "read_file", "arguments": '{"path": "/nope"}'}])]
@@ -567,6 +589,22 @@ class TestCustomWebWorkbench(unittest.TestCase):
                 self.assertGreater(chunk_events[-1]["est_tokens"], 0)
                 self.assertEqual(chunk_events[-1]["context_len"], 32768)
                 self.assertIn("live_tok_per_s", chunk_events[-1])
+
+                # Reload hydration: /api/status preserves user & assistant transcript for reload
+                st_after = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
+                self.assertFalse(st_after["is_busy"])
+                self.assertTrue(any(m["role"] == "user" and "Run 6*7" in m["text"] for m in st_after["messages"]))
+                self.assertTrue(any(m["role"] == "assistant" and "42 confirmed." in m["text"] for m in st_after["messages"]))
+
+                # /clear resets display transcript on server cleanly
+                clr_req = urllib.request.Request(
+                    f"{base}/api/command",
+                    data=json.dumps({"command": "/clear"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                clr_res = json.loads(urllib.request.urlopen(clr_req).read().decode("utf-8"))
+                self.assertEqual(clr_res["status"]["messages"], [])
             finally:
                 srv.shutdown()
                 srv.server_close()
@@ -769,6 +807,9 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         self.assertIn("max-height: 520px;", html)
         self.assertIn("renderMarkdownChunk", html)
         self.assertIn("formatInlineMd", html)
+        self.assertIn("compact-block", html)
+        self.assertIn("Compacted Summary", html)
+        self.assertIn("streamChatRequest", html)
         self.assertIn("<table>", html)
         self.assertIn("min-height: 0;", html)
         self.assertIn("display: block;", html)
