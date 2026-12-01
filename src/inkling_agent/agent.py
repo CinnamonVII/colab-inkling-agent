@@ -124,7 +124,7 @@ def stream_agent(
     history: Any = None,
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     tools_enabled: bool = True,
-    max_tokens: int = 2048,
+    max_tokens: int = 8192,
     temperature: float = 0.6,
     top_p: float = 1.0,
     show_thinking: bool = True,
@@ -204,6 +204,7 @@ def stream_agent(
             thinking_buf = ""
             answer_buf = ""
             tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+            finish_reason = None
 
             for chunk in stream:
                 usage = getattr(chunk, "usage", None)
@@ -213,7 +214,10 @@ def stream_agent(
 
                 if not getattr(chunk, "choices", None):
                     continue
-                delta = chunk.choices[0].delta
+                choice0 = chunk.choices[0]
+                if getattr(choice0, "finish_reason", None):
+                    finish_reason = choice0.finish_reason
+                delta = choice0.delta
                 reasoning_piece = (
                     getattr(delta, "reasoning_content", None)
                     or getattr(delta, "reasoning", None)
@@ -267,7 +271,10 @@ def stream_agent(
                     transcript_prefix += "\n"
 
             if not ordered_tool_calls:
-                if not transcript_prefix:
+                if finish_reason == "length":
+                    trunc_note = f"\n\n[Truncated at max_tokens={int(max_tokens)}: increase Max Tokens in Settings if the answer was cut short.]"
+                    yield (transcript_prefix or "(truncated before output)") + trunc_note
+                elif not transcript_prefix:
                     yield "(no text returned)"
                 return
 

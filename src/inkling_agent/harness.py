@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import re
 import subprocess
 import time
 from dataclasses import dataclass
@@ -407,7 +408,7 @@ class CodingHarness:
         history_override: Any = None,
         system_prompt: str = DEFAULT_SYSTEM_PROMPT,
         tools_enabled: bool = True,
-        max_tokens: int = 2048,
+        max_tokens: int = 8192,
         temperature: float | None = None,
         top_p: float | None = None,
         show_thinking: bool = True,
@@ -455,10 +456,16 @@ class CodingHarness:
             final_step_text = chunk_text
             yield prefix_notice + chunk_text
 
+        # Strip [Thinking] blocks from stored turn history so prior reasoning does not bloat 32K context
+        cleaned_assistant = re.sub(
+            r"\[Thinking\]\n[\s\S]*?(?:\n\[/Thinking\]\n*|$)",
+            "",
+            final_step_text,
+        ).strip() or final_step_text
         self.history.extend(
             [
                 {"role": "user", "content": text_in},
-                {"role": "assistant", "content": final_step_text},
+                {"role": "assistant", "content": cleaned_assistant},
             ]
         )
         if self.auto_save_sessions:

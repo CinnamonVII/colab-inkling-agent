@@ -189,7 +189,7 @@ def create_web_server(
                         user_input=str(req.get("message", "")),
                         system_prompt=str(req.get("system_prompt") or DEFAULT_SYSTEM_PROMPT),
                         tools_enabled=bool(req.get("tools_enabled", True)),
-                        max_tokens=int(req.get("max_tokens", 2048)),
+                        max_tokens=int(req.get("max_tokens", 8192)),
                         temperature=req.get("temperature"),
                         top_p=req.get("top_p"),
                         show_thinking=bool(req.get("show_thinking", True)),
@@ -237,33 +237,60 @@ def _find_free_port(preferred: int = 7860) -> int:
     return preferred
 
 
-def _start_cloudflared_tunnel(port: int, timeout_s: float = 15.0) -> tuple[subprocess.Popen | None, str | None]:
-    """Optional public HTTPS quick tunnel via cloudflared."""
+def _start_cloudflared_tunnel(port: int, timeout_s: float = 25.0) -> tuple[subprocess.Popen | None, str | None]:
+    """Start a public HTTPS quick tunnel via cloudflared (--protocol http2 for Colab reliability)."""
     bin_path = shutil.which("cloudflared") or str(Path.home() / ".local" / "bin" / "cloudflared")
     if not Path(bin_path).exists():
         try:
             Path(bin_path).parent.mkdir(parents=True, exist_ok=True)
             url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-            subprocess.run(["curl", "-fsSL", url, "-o", bin_path], check=True, timeout=30)
+            print("Installing cloudflared for public HTTPS access...")
+            subprocess.run(["curl", "-fsSL", url, "-o", bin_path], check=True, timeout=45)
             os.chmod(bin_path, 0o755)
-        except Exception:
+        except Exception as exc:
+            print(f"Warning: could not download cloudflared ({exc}).")
             return None, None
 
     proc = subprocess.Popen(
-        [bin_path, "tunnel", "--url", f"http://127.0.0.1:{port}", "--no-autoupdate"],
+        [
+            bin_path,
+            "tunnel",
+            "--protocol",
+            "http2",
+            "--url",
+            f"http://127.0.0.1:{port}",
+            "--no-autoupdate",
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        bufsize=1,
     )
-    t0 = time.perf_counter()
+
+    found_url: list[str] = []
+    found_ev = threading.Event()
+    recent_lines: list[str] = []
     url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com")
-    while time.perf_counter() - t0 < timeout_s:
-        if proc.poll() is not None:
-            return None, None
-        line = proc.stdout.readline() if proc.stdout else ""
-        m = url_re.search(line)
-        if m:
-            return proc, m.group(0)
+
+    def _reader() -> None:
+        if not proc.stdout:
+            return
+        for line in proc.stdout:
+            clean = line.rstrip()
+            if len(recent_lines) < 40:
+                recent_lines.append(clean)
+            if not found_ev.is_set():
+                m = url_re.search(clean)
+                if m:
+                    found_url.append(m.group(0))
+                    found_ev.set()
+
+    threading.Thread(target=_reader, daemon=True).start()
+    found_ev.wait(timeout=timeout_s)
+    if found_url:
+        return proc, found_url[0]
+    if recent_lines:
+        print("Cloudflared tunnel did not return URL. Last output:\n" + "\n".join(recent_lines[-8:]))
     return proc, None
 
 
@@ -313,11 +340,11 @@ def launch_ui(
         tun_proc, public_url = _start_cloudflared_tunnel(listen_port)
         _ACTIVE_WEB["tunnel"] = tun_proc
 
-    print(f"\nCustom Workbench URL (local) : {local_url}")
-    if colab_proxy_url:
-        print(f"Colab Proxy URL              : {colab_proxy_url}")
     if public_url:
-        print(f"Public Cloudflared URL       : {public_url}")
+        print(f"\nOpen Workbench (Cloudflare): {public_url}")
+    elif colab_proxy_url:
+        print(f"\nOpen Workbench (Colab Proxy): {colab_proxy_url}")
+    print(f"Local Server                 : {local_url}")
 
     if "google.colab" in sys.modules:
         try:
@@ -327,7 +354,7 @@ def launch_ui(
             display(
                 HTML(
                     f'<p><strong>Inkling Workbench Ready:</strong> '
-                    f'<a href="{target_url}" target="_blank">{target_url}</a></p>'
+                    f'<a href="{target_url}" target="_blank" rel="noopener noreferrer">{target_url}</a></p>'
                 )
             )
         except Exception:

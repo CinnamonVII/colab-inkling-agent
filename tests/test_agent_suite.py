@@ -720,6 +720,37 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             self.assertIn("deck@192.168.1.50", captured["cmd"])
             self.assertIn("2222", captured["cmd"])
 
+    def test_finish_reason_length_warns_and_history_strips_thinking(self):
+        # Simulate model hitting max_tokens mid-thinking without producing answer or tool_call
+        chunk1 = _make_chunk(reasoning="Very deep reasoning that gets cut off")
+        chunk1.choices[0].finish_reason = "length"
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = iter([chunk1])
+
+        out = list(stream_agent(mock_client, "inkling-2", "Solve hard task", max_tokens=2048, include_memory=False))[-1]
+        self.assertIn("Truncated at max_tokens=2048", out)
+
+        # Verify CodingHarness strips [Thinking]...[/Thinking] from stored history
+        turn1 = [
+            _make_chunk(reasoning="Internal chain of thought"),
+            _make_chunk(content="Clean final answer."),
+        ]
+        mock_client.chat.completions.create.return_value = iter(turn1)
+        cfg = {"tier": "L4", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+        h = CodingHarness(agent=ToolAgent(cfg, "inkling-2", client=mock_client))
+        h.auto_save_sessions = False
+        _ = list(h.stream_turn("Hi", tools_enabled=False))
+        self.assertEqual(h.history[-1]["content"], "Clean final answer.")
+        self.assertNotIn("[Thinking]", h.history[-1]["content"])
+
+    def test_web_ui_stacked_layout_and_sidebar_invariants(self):
+        html = (REPO_ROOT / "src" / "inkling_agent" / "web_ui.html").read_text(encoding="utf-8")
+        self.assertIn("parseAgentBlocks", html)
+        self.assertIn("renderStackedBlocks", html)
+        self.assertIn("min-height: 0;", html)
+        self.assertIn("display: block;", html)
+        self.assertNotIn("text-transform: uppercase", html)
+
 
 if __name__ == "__main__":
     unittest.main()
