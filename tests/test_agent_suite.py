@@ -33,7 +33,15 @@ for mod_name in ("openai", "ddgs", "bs4", "gradio"):
         sys.modules[mod_name] = stub
 
 from inkling_agent.agent import extract_fallback_tool_calls, stream_agent  # noqa: E402
+from inkling_agent.agent_stack import (  # noqa: E402
+    AGENT_STACK_CONFIG,
+    configure_agent_stack,
+    load_skills_index_context,
+    maybe_sync_agent_stack,
+    sync_agent_stack,
+)
 from inkling_agent.config import resolve_tier_config  # noqa: E402
+from inkling_agent.mcp_hub import MCP_HUB  # noqa: E402
 from inkling_agent.memory import MEMORY_CONFIG, configure_memory, load_memory_context  # noqa: E402
 from inkling_agent.server import build_server_command  # noqa: E402
 from inkling_agent.tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call  # noqa: E402
@@ -227,6 +235,134 @@ class TestGitHubMemory(unittest.TestCase):
             sent_messages = mock_client.chat.completions.create.call_args.kwargs["messages"]
             self.assertEqual(sent_messages[0]["role"], "system")
             self.assertIn("User prefers pytest over unittest.", sent_messages[0]["content"])
+
+
+class TestAgentStackSyncAndMcp(unittest.TestCase):
+    def setUp(self):
+        self._orig_url = AGENT_STACK_CONFIG.repo_url
+        self._orig_branch = AGENT_STACK_CONFIG.branch
+        self._orig_dir = AGENT_STACK_CONFIG.repo_dir
+        self._orig_skills_dir = AGENT_STACK_CONFIG.skills_dir
+        self._orig_token = AGENT_STACK_CONFIG.github_token
+        self._orig_auto = AGENT_STACK_CONFIG.auto_check_updates
+        self._orig_interval = AGENT_STACK_CONFIG.sync_interval_s
+
+    def tearDown(self):
+        configure_agent_stack(
+            repo_url=self._orig_url,
+            branch=self._orig_branch,
+            repo_dir=self._orig_dir,
+            skills_dir=self._orig_skills_dir,
+            github_token=self._orig_token,
+            auto_check_updates=self._orig_auto,
+            sync_interval_s=self._orig_interval,
+        )
+        MCP_HUB.servers = {}
+
+    def test_live_sync_detects_new_skill_and_mcp_and_loads_skills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bare_remote = tmp_path / "agent_stack_remote.git"
+            author_clone = tmp_path / "author_stack"
+            runtime_clone = tmp_path / "runtime_stack"
+            skills_cache = tmp_path / "skills_cache"
+
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare_remote)], check=True, capture_output=True)
+            subprocess.run(["git", "clone", str(bare_remote), str(author_clone)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(author_clone), "checkout", "-b", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(author_clone), "config", "user.name", "Test"], check=True)
+            subprocess.run(["git", "-C", str(author_clone), "config", "user.email", "test@example.com"], check=True)
+
+            # Initial commit with 1 skill (whose frontmatter name differs from folder) and mcp.json
+            (author_clone / "skills" / "react-best-practices").mkdir(parents=True)
+            (author_clone / "skills" / "react-best-practices" / "SKILL.md").write_text(
+                "---\nname: vercel-react-best-practices\ndescription: React perf rules.\n---\n# React\nUse memo carefully.\n",
+                encoding="utf-8",
+            )
+            (author_clone / "data").mkdir(parents=True)
+            (author_clone / "data" / "mcp.json").write_text(
+                json.dumps(
+                    {
+                        "servers": [
+                            {"name": "context7", "type": "remote", "url": "https://mcp.context7.com/mcp", "enabled": True},
+                            {
+                                "name": "missing_bin",
+                                "type": "local",
+                                "command": "/nonexistent/bin",
+                                "requires": ["path:/nonexistent/bin"],
+                                "enabled": True,
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(author_clone), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(author_clone), "commit", "-m", "initial stack"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(author_clone), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+            configure_agent_stack(
+                repo_url=str(bare_remote),
+                branch="main",
+                repo_dir=runtime_clone,
+                skills_dir=skills_cache,
+                auto_check_updates=True,
+                sync_interval_s=10,
+            )
+
+            summary1 = sync_agent_stack(force=False, probe_mcp=False)
+            self.assertIn("1 new/updated skills ['react-best-practices']", summary1)
+            self.assertEqual(MCP_HUB.servers["context7"].status, "ready")
+            self.assertEqual(MCP_HUB.servers["missing_bin"].status, "unmet_requires")
+
+            # Frontmatter alias lookup + traversal protection
+            by_fm = execute_tool_call("read_skill", json.dumps({"name": "vercel-react-best-practices"}))
+            self.assertIn("Use memo carefully.", by_fm)
+            trav = execute_tool_call("read_skill", json.dumps({"name": "react-best-practices", "resource_path": "../../etc/passwd"}))
+            self.assertIn("forbidden", trav.lower())
+
+            # Push a brand new skill + brand new MCP server to remote
+            (author_clone / "skills" / "fresh-debug-skill").mkdir(parents=True)
+            (author_clone / "skills" / "fresh-debug-skill" / "SKILL.md").write_text(
+                "---\nname: fresh-debug-skill\ndescription: New debugging workflow.\n---\n# Fresh Debug\nStep 1.\n",
+                encoding="utf-8",
+            )
+            (author_clone / "data" / "mcp.json").write_text(
+                json.dumps(
+                    {
+                        "servers": [
+                            {"name": "context7", "type": "remote", "url": "https://mcp.context7.com/mcp", "enabled": True},
+                            {"name": "docs-mirror", "type": "remote", "url": "https://example.com/mcp", "enabled": True},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(["git", "-C", str(author_clone), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(author_clone), "commit", "-m", "add fresh skill & mcp"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(author_clone), "push", "origin", "main"], check=True, capture_output=True)
+
+            # Force interval elapsed so maybe_sync_agent_stack checks remote HEAD automatically
+            AGENT_STACK_CONFIG.last_check_ts = 0.0
+            update_res = maybe_sync_agent_stack()
+            self.assertIsNotNone(update_res)
+            self.assertIn("1 new/updated skills ['fresh-debug-skill']", update_res)
+            self.assertIn("1 unchanged", update_res)
+            self.assertIn("docs-mirror", MCP_HUB.servers)
+            self.assertIn("fresh-debug-skill", load_skills_index_context())
+
+            # Verify MCP tool call formatting through McpHub
+            fake_mcp_res = types.SimpleNamespace(
+                isError=False,
+                content=[types.SimpleNamespace(text="Resolved /vercel/next.js")],
+                structuredContent=None,
+            )
+            with patch("inkling_agent.mcp_hub._run_coro", return_value=fake_mcp_res):
+                out = execute_tool_call(
+                    "mcp_call",
+                    json.dumps({"server": "context7", "tool": "resolve-library-id", "arguments": {"libraryName": "nextjs"}}),
+                )
+            self.assertEqual(out, "Resolved /vercel/next.js")
 
 
 if __name__ == "__main__":

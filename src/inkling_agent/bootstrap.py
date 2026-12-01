@@ -6,6 +6,7 @@ import argparse
 from pathlib import Path
 
 from .agent import ToolAgent
+from .agent_stack import DEFAULT_AGENT_STACK_URL, configure_agent_stack, sync_agent_stack
 from .config import DEFAULT_A100_40_MODEL, detect_gpu_and_tier
 from .memory import configure_memory
 from .server import ensure_backend_installed, start_server
@@ -22,15 +23,36 @@ def bootstrap_setup(
     branch: str = "main",
     github_token: str | None = None,
     auto_sync_memory: bool = True,
+    sync_stack: bool = True,
+    agent_stack_url: str = DEFAULT_AGENT_STACK_URL,
+    agent_stack_branch: str = "main",
+    agent_stack_dir: str | Path | None = None,
+    auto_check_agent_stack: bool = True,
+    sync_interval_s: int = 300,
 ) -> ToolAgent:
-    """Configure persistent memory, detect GPU, launch OpenAI API server, and return a ready ToolAgent."""
+    """Configure memory + agent-stack sync, detect GPU, launch OpenAI server, and return ToolAgent."""
     mem_cfg = configure_memory(
         repo_dir=repo_dir,
         branch=branch,
         github_token=github_token,
         auto_sync=auto_sync_memory,
     )
-    print(f"Memory Dir   : {mem_cfg.memory_dir} (GitHub push auth: {'ready' if mem_cfg.github_token else 'local-only unless GITHUB_TOKEN set'})")
+    print(
+        f"Memory Dir   : {mem_cfg.memory_dir} "
+        f"(GitHub push auth: {'ready' if mem_cfg.github_token else 'local-only unless GITHUB_TOKEN set'})"
+    )
+
+    configure_agent_stack(
+        repo_url=agent_stack_url,
+        branch=agent_stack_branch,
+        repo_dir=agent_stack_dir,
+        github_token=github_token,
+        auto_check_updates=auto_check_agent_stack,
+        sync_interval_s=sync_interval_s,
+    )
+    if sync_stack:
+        print("Syncing MCPs and skills from agent-stack...")
+        print(sync_agent_stack(force=False, probe_mcp=True))
 
     config = detect_gpu_and_tier(
         tier_override=tier_override,
@@ -71,6 +93,12 @@ def run_all(
     branch: str = "main",
     github_token: str | None = None,
     auto_sync_memory: bool = True,
+    sync_stack: bool = True,
+    agent_stack_url: str = DEFAULT_AGENT_STACK_URL,
+    agent_stack_branch: str = "main",
+    agent_stack_dir: str | Path | None = None,
+    auto_check_agent_stack: bool = True,
+    sync_interval_s: int = 300,
 ) -> ToolAgent:
     """End-to-end launcher called by the single-cell Colab notebook."""
     agent = bootstrap_setup(
@@ -83,6 +111,12 @@ def run_all(
         branch=branch,
         github_token=github_token,
         auto_sync_memory=auto_sync_memory,
+        sync_stack=sync_stack,
+        agent_stack_url=agent_stack_url,
+        agent_stack_branch=agent_stack_branch,
+        agent_stack_dir=agent_stack_dir,
+        auto_check_agent_stack=auto_check_agent_stack,
+        sync_interval_s=sync_interval_s,
     )
     if launch_gradio:
         launch_ui(agent, share=share, debug=False)

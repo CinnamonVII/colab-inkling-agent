@@ -18,6 +18,14 @@ One-cell Google Colab Pro launcher that automatically detects your attached GPU,
 - `web_search` — keyless DuckDuckGo search (`ddgs`)
 - `fetch_url` — webpage text extraction (`requests` + `beautifulsoup4`)
 - `memory_read` / `memory_write` / `memory_list` / `memory_sync` — persistent markdown memory under [`memory/`](memory/MEMORY.md) synced to GitHub
+- `sync_agent_stack` / `list_skills` / `read_skill` — live sync + on-demand skill loading from `CinnamonVII/agent-stack`
+- `mcp_list_servers` / `mcp_list_tools` / `mcp_call` — live MCP client bridging remote HTTP and local stdio MCP servers from `agent-stack/data/mcp.json`
+
+## Auto-Syncing Skills & MCPs from `agent-stack`
+
+- At startup (and automatically via throttled remote `git ls-remote` checks every 5 minutes when enabled, or manually via `sync_agent_stack`), the agent pulls `CinnamonVII/agent-stack`, installs any new/updated skills from `data/skills.lock.tsv` and `skills/`, applies `data/fixups.tsv`, and reloads `data/mcp.json`.
+- Because `CinnamonVII/agent-stack` is private, store a GitHub PAT in **Colab Secrets** as `GITHUB_TOKEN` (this single secret authenticates both pulling `agent-stack` and pushing `memory/` updates).
+- Compatible remote MCPs (like `context7` out of the box, or `github` when `GITHUB_TOKEN` / `GITHUB_MCP_PAT` is set) and local `npx`/`uvx` MCPs (when `node`/`uv` are present on the VM) become callable directly via `mcp_call`.
 
 ## Persistent Memory Across Colab Sessions
 

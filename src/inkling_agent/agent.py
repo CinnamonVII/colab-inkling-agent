@@ -9,18 +9,23 @@ from typing import Any, Iterator
 
 from openai import OpenAI
 
+from .agent_stack import load_skills_index_context, maybe_sync_agent_stack
+from .mcp_hub import MCP_HUB
 from .memory import load_memory_context
 from .tools import TOOL_SCHEMAS, execute_tool_call
 
 DEFAULT_SYSTEM_PROMPT = (
     "You are an autonomous coding, research, and reasoning assistant running inside Google Colab.\n"
-    "You have access to Colab/web tools (run_python, run_bash, read_file, write_file, list_files, web_search, fetch_url) "
-    "and persistent GitHub memory tools (memory_read, memory_write, memory_list, memory_sync).\n"
+    "You have access to:\n"
+    "- Colab/web tools: run_python, run_bash, read_file, write_file, list_files, web_search, fetch_url\n"
+    "- Persistent GitHub memory tools: memory_read, memory_write, memory_list, memory_sync\n"
+    "- Synced agent-stack Skills & MCP tools: read_skill, list_skills, sync_agent_stack, mcp_list_servers, mcp_list_tools, mcp_call\n"
     "Rules:\n"
-    "1. Whenever a task needs live facts, file inspection, code execution, or math verification, invoke the tool directly "
+    "1. Whenever a task needs live facts, file inspection, code execution, library docs, or verification, invoke the tool directly "
     "instead of narrating that you are about to call it or guessing results.\n"
-    "2. Base every claim about files, command outputs, or search results on actual tool responses.\n"
-    "3. When the user asks you to remember something or establishes durable preferences/decisions, save it with memory_write."
+    "2. If a task matches one of your synced skills, call `read_skill(name)` first and follow its workflow.\n"
+    "3. Use `mcp_list_tools(server)` + `mcp_call(server, tool, arguments)` whenever an agent-stack MCP (e.g. context7) fits the task.\n"
+    "4. Base every claim about files, command outputs, or tool results on actual tool responses, and save durable preferences with `memory_write`."
 )
 
 _RAW_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -104,11 +109,18 @@ def stream_agent(
     include_memory: bool = True,
 ) -> Iterator[str]:
     """Run a streaming OpenAI tool-calling loop, yielding strictly monotonic cumulative text."""
-    full_system_prompt = system_prompt
+    maybe_sync_agent_stack()
+
+    system_sections = [system_prompt]
     if include_memory:
-        mem_block = load_memory_context()
-        if mem_block:
-            full_system_prompt = f"{system_prompt}\n\n{mem_block}"
+        for block in (
+            load_memory_context(),
+            load_skills_index_context(),
+            MCP_HUB.load_index_context(),
+        ):
+            if block:
+                system_sections.append(block)
+    full_system_prompt = "\n\n".join(system_sections)
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": full_system_prompt}]
     messages.extend(normalize_history(history))

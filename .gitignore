@@ -6,3 +6,5 @@ dist/
 build/
 .venv/
 *.log
+.agent_stack_cache/
+.agent_stack_repo/

@@ -16,6 +16,8 @@ import requests
 from bs4 import BeautifulSoup
 from ddgs import DDGS
 
+from .agent_stack import tool_list_skills, tool_read_skill, tool_sync_agent_stack
+from .mcp_hub import tool_mcp_call, tool_mcp_list_servers, tool_mcp_list_tools
 from .memory import memory_list, memory_read, memory_sync, memory_write
 
 MAX_TOOL_OUTPUT_CHARS = 8000
@@ -190,6 +192,12 @@ TOOL_DISPATCH = {
     "memory_write": memory_write,
     "memory_list": memory_list,
     "memory_sync": memory_sync,
+    "sync_agent_stack": tool_sync_agent_stack,
+    "list_skills": tool_list_skills,
+    "read_skill": tool_read_skill,
+    "mcp_list_servers": tool_mcp_list_servers,
+    "mcp_list_tools": tool_mcp_list_tools,
+    "mcp_call": tool_mcp_call,
 }
 
 TOOL_SCHEMAS = [
@@ -348,6 +356,80 @@ TOOL_SCHEMAS = [
                 "properties": {
                     "commit_message": {"type": "string", "description": "Git commit message for memory updates."}
                 },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "sync_agent_stack",
+            "description": "Pull the latest CinnamonVII/agent-stack repo, install any newly added/updated skills, and reload MCP servers.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "force": {"type": "boolean", "description": "Force reinstalling all skills even if unchanged."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_skills",
+            "description": "List all skills currently synced from agent-stack.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_skill",
+            "description": "Read a synced skill's SKILL.md instructions (or a file inside that skill's folder).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Skill directory or frontmatter name."},
+                    "resource_path": {"type": "string", "description": "Optional subpath inside the skill (default SKILL.md)."},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_list_servers",
+            "description": "List MCP servers synced from agent-stack/data/mcp.json and their availability/tools.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_list_tools",
+            "description": "Connect to a ready MCP server and inspect its exposed tools and JSON parameter schemas.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name, e.g. 'context7' or 'github'."}
+                },
+                "required": ["server"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_call",
+            "description": "Invoke a tool on a ready MCP server from agent-stack.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string", "description": "MCP server name (e.g. 'context7')."},
+                    "tool": {"type": "string", "description": "Tool name exposed by that MCP server."},
+                    "arguments": {"type": "object", "description": "JSON object arguments for the MCP tool."},
+                },
+                "required": ["server", "tool"],
             },
         },
     },

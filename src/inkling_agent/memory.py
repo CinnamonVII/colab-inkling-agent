@@ -101,8 +101,13 @@ def _scrub_secret(text: str, token: str | None) -> str:
     return text
 
 
-def _run_git(args: list[str], token: str | None = None) -> subprocess.CompletedProcess:
-    repo = MEMORY_CONFIG.repo_dir
+def run_git_with_token(
+    args: list[str],
+    repo_dir: Path | None = None,
+    token: str | None = None,
+    timeout: int = 60,
+) -> subprocess.CompletedProcess:
+    """Run a git command cleanly with optional ephemeral GIT_ASKPASS token authentication."""
     env = os.environ.copy()
     env["GIT_TERMINAL_PROMPT"] = "0"
 
@@ -124,12 +129,17 @@ def _run_git(args: list[str], token: str | None = None) -> subprocess.CompletedP
             env["INKLING_GH_USER"] = "x-access-token"
             env["INKLING_GH_TOKEN"] = token
 
+        cmd = ["git"]
+        if repo_dir is not None:
+            cmd.extend(["-C", str(repo_dir)])
+        cmd.extend(args)
+
         return subprocess.run(
-            ["git", "-C", str(repo), *args],
+            cmd,
             env=env,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=timeout,
         )
     finally:
         if askpass_path is not None and askpass_path.exists():
@@ -137,6 +147,10 @@ def _run_git(args: list[str], token: str | None = None) -> subprocess.CompletedP
                 askpass_path.unlink()
             except OSError:
                 pass
+
+
+def _run_git(args: list[str], token: str | None = None) -> subprocess.CompletedProcess:
+    return run_git_with_token(args, repo_dir=MEMORY_CONFIG.repo_dir, token=token)
 
 
 def _ensure_git_identity() -> None:
