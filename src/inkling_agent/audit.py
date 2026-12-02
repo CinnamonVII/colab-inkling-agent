@@ -236,10 +236,14 @@ def tool_audit_fetch_npm_package(package: str, dest_dir: str = "") -> str:
 # --------------------------------------------------------------------------
 _WP_SINK_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
     ("HIGH", "WP_SQL_UNPREPARED", re.compile(r"\$wpdb->(?:query|get_results|get_var|get_row|get_col)\s*\((?!.*->prepare\s*\().*\$", re.IGNORECASE)),
+    ("HIGH", "WP_FILE_UPLOAD", re.compile(r"(?:\$_FILES\b|\b(?:wp_handle_upload|media_handle_upload|move_uploaded_file)\s*\()", re.IGNORECASE)),
+    ("HIGH", "WP_AUTH_OR_PRIV_SINK", re.compile(r"\b(?:wp_set_auth_cookie|wp_set_current_user|wp_update_user|wp_insert_user)\s*\(", re.IGNORECASE)),
+    ("HIGH", "WP_ARBITRARY_OPTION_OR_META", re.compile(r"\b(?:update_option|update_site_option|update_user_meta)\s*\(\s*\$", re.IGNORECASE)),
     ("HIGH", "PHP_DESERIALIZE", re.compile(r"\b(?:maybe_)?unserialize\s*\(", re.IGNORECASE)),
     ("HIGH", "PHP_CMD_OR_EVAL", re.compile(r"\b(?:exec|shell_exec|system|passthru|proc_open|popen|eval|assert)\s*\(", re.IGNORECASE)),
     ("HIGH", "PHP_DYNAMIC_INCLUDE", re.compile(r"\b(?:include|require)(?:_once)?\s*(?:\(\s*|\s+)\$", re.IGNORECASE)),
-    ("MEDIUM", "PHP_FILE_OP", re.compile(r"\b(?:file_put_contents|move_uploaded_file|unlink|wp_delete_file|extractTo|copy)\s*\(", re.IGNORECASE)),
+    ("MEDIUM", "WP_OPTION_UPDATE", re.compile(r"\b(?:update_option|update_site_option|update_user_meta)\s*\(.*\$_(?:POST|GET|REQUEST)\b", re.IGNORECASE)),
+    ("MEDIUM", "PHP_FILE_OP", re.compile(r"\b(?:file_put_contents|unlink|wp_delete_file|extractTo|copy)\s*\(", re.IGNORECASE)),
     ("MEDIUM", "WP_SSRF_OR_REDIRECT", re.compile(r"\b(?:wp_remote_get|wp_remote_post|wp_remote_request|curl_exec|wp_redirect)\s*\(.*\$", re.IGNORECASE)),
     ("MEDIUM", "PHP_RAW_SUPERGLOBAL_ECHO", re.compile(r"\b(?:echo|print)\s+.*\$_(?:GET|POST|REQUEST|COOKIE|SERVER)\b", re.IGNORECASE)),
 ]
@@ -250,6 +254,7 @@ _WP_ENTRYPOINT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("UNAUTH_ADMIN_POST", re.compile(r"add_action\s*\(\s*['\"]admin_post_nopriv_([^'\"]+)['\"]", re.IGNORECASE)),
     ("ADMIN_POST", re.compile(r"add_action\s*\(\s*['\"]admin_post_([^'\"]+)['\"]", re.IGNORECASE)),
     ("SHORTCODE", re.compile(r"add_shortcode\s*\(\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)),
+    ("BLOCK_TYPE", re.compile(r"register_block_type\s*\(\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)),
     ("REST_ROUTE", re.compile(r"register_rest_route\s*\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)),
 ]
 

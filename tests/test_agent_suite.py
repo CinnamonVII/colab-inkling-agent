@@ -869,11 +869,15 @@ class TestCustomWebWorkbench(unittest.TestCase):
                 "<?php\n"
                 "add_action('wp_ajax_nopriv_export_data', 'handle_export');\n"
                 "register_rest_route('demo/v1', '/items', ['methods' => 'GET', 'permission_callback' => '__return_true']);\n"
+                "register_block_type('demo/card', ['render_callback' => 'render_card']);\n"
                 "class DemoHandler {\n"
                 "    public static function handle_export() {\n"
                 "        global $wpdb;\n"
                 "        $id = $_GET['id'];\n"
                 "        $wpdb->get_results(\"SELECT * FROM wp_posts WHERE ID = $id\");\n"
+                "        update_option($opt_name, $_POST['val']);\n"
+                "        wp_set_auth_cookie($user_id);\n"
+                "        move_uploaded_file($_FILES['f']['tmp_name'], $dst);\n"
                 "        return maybe_unserialize($_POST['blob']);\n"
                 "    }\n"
                 "}\n",
@@ -883,6 +887,10 @@ class TestCustomWebWorkbench(unittest.TestCase):
             self.assertIn("WP_UNAUTH_AJAX", wp_scan)
             self.assertIn("WP_REST_PERMISSION", wp_scan)
             self.assertIn("WP_SQL_UNPREPARED", wp_scan)
+            self.assertIn("WP_FILE_UPLOAD", wp_scan)
+            self.assertIn("WP_AUTH_OR_PRIV_SINK", wp_scan)
+            self.assertIn("WP_ARBITRARY_OPTION_OR_META", wp_scan)
+            self.assertIn("[BLOCK_TYPE]", wp_scan)
             self.assertIn("PHP_DESERIALIZE", wp_scan)
 
             php_outline = execute_tool_call("code_outline", json.dumps({"path": str(plugin_php)}))
