@@ -32,7 +32,7 @@ from .feedback import (
     tool_ssh_screenshot,
     tool_web_preview,
 )
-from .mcp_hub import tool_mcp_call, tool_mcp_list_servers, tool_mcp_list_tools
+from .mcp_hub import MCP_HUB, tool_mcp_call, tool_mcp_list_servers, tool_mcp_list_tools
 from .memory import (
     memory_fact_set,
     memory_journal_add,
@@ -57,7 +57,7 @@ from .proc_ssh import (
     tool_ssh_scp,
 )
 from .telemetry import record_tool_outcome, tool_self_log_lesson, tool_self_reflect
-from .world import tool_discord_inspect, tool_discord_send, tool_jellyfin_query, tool_world_status
+from .world import get_world_readiness, tool_discord_inspect, tool_discord_send, tool_jellyfin_query, tool_world_status
 
 MAX_TOOL_OUTPUT_CHARS = 8000
 TOOL_PYTHON_NS: dict[str, Any] = {"__name__": "__colab_tool__"}
@@ -119,7 +119,12 @@ def set_session_todos(todos: list[dict[str, str]]) -> None:
 def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
     if len(text) <= limit:
         return text
-    return text[:limit] + f"\n... [truncated {len(text) - limit} chars]"
+    head_len = max(200, limit // 4)
+    tail_len = max(200, limit - head_len)
+    omitted = len(text) - (head_len + tail_len)
+    if omitted <= 0:
+        return text[:limit]
+    return f"{text[:head_len]}\n... [truncated {omitted} chars] ...\n{text[-tail_len:]}"
 
 
 def tool_run_python(code: str) -> str:
@@ -207,18 +212,94 @@ def _record_snapshot_and_write(p: Path, new_text: str) -> None:
         cb(p.resolve(), existed, prev_text, new_text)
 
 
+def _post_edit_diagnostics(p: Path) -> str:
+    if p.suffix.lower() not in {".py", ".js", ".ts", ".tsx", ".jsx", ".json"}:
+        return ""
+    try:
+        diag = tool_code_diagnostics(str(p))
+    except Exception:
+        return ""
+    if "0 diagnostics" in diag:
+        return "\n[diagnostics] 0 issues"
+    return "\n" + diag
+
+
+def _adjust_replacement_indent(replacement: str, orig_first: str, targ_first: str) -> str:
+    orig_ws = orig_first[: len(orig_first) - len(orig_first.lstrip(" \t"))]
+    targ_ws = targ_first[: len(targ_first) - len(targ_first.lstrip(" \t"))]
+    if orig_ws == targ_ws:
+        return replacement
+    rep_lines = replacement.splitlines(keepends=True)
+    if len(orig_ws) > len(targ_ws) and orig_ws.startswith(targ_ws):
+        extra = orig_ws[len(targ_ws):]
+        return "".join((extra + ln) if ln.strip() else ln for ln in rep_lines)
+    if len(targ_ws) > len(orig_ws) and targ_ws.startswith(orig_ws):
+        drop = targ_ws[len(orig_ws):]
+        return "".join((ln[len(drop):] if ln.startswith(drop) else ln) if ln.strip() else ln for ln in rep_lines)
+    return replacement
+
+
+def _apply_relaxed_line_edit(
+    original: str,
+    target: str,
+    replacement: str,
+    replace_all: bool,
+) -> tuple[str | None, int, str | None]:
+    """Fallback whitespace-stripped line-block matcher when exact substring fails."""
+    t_lines = target.splitlines()
+    if not t_lines or not any(ln.strip() for ln in t_lines):
+        return None, 0, None
+    orig_lines = original.splitlines(keepends=True)
+    n_t = len(t_lines)
+    if n_t > len(orig_lines):
+        return None, 0, None
+
+    norm_t = [ln.strip() for ln in t_lines]
+    norm_o = [ln.strip() for ln in orig_lines]
+    match_indices = [i for i in range(len(orig_lines) - n_t + 1) if norm_o[i : i + n_t] == norm_t]
+    if not match_indices:
+        return None, 0, None
+    if len(match_indices) > 1 and not replace_all:
+        return None, len(match_indices), "ambiguous"
+
+    # Reject overlapping matches when replace_all=True
+    selected: list[int] = []
+    next_min = 0
+    for idx in match_indices:
+        if idx >= next_min:
+            selected.append(idx)
+            next_min = idx + n_t
+        if not replace_all:
+            break
+
+    rep_ends_nl = replacement.endswith("\n")
+    parts: list[str] = []
+    cursor = 0
+    for idx in selected:
+        parts.extend(orig_lines[cursor:idx])
+        matched_slice = orig_lines[idx : idx + n_t]
+        rep_block = _adjust_replacement_indent(replacement, matched_slice[0], t_lines[0])
+        if matched_slice[-1].endswith("\n") and not rep_ends_nl and not rep_block.endswith("\n"):
+            rep_block += "\n"
+        parts.append(rep_block)
+        cursor = idx + n_t
+    parts.extend(orig_lines[cursor:])
+    return "".join(parts), len(selected), None
+
+
 def tool_write_file(path: str, content: str) -> str:
     """Write or overwrite a local file, creating parent directories automatically."""
     p = Path(path).expanduser()
     try:
         _record_snapshot_and_write(p, content)
-        return f"OK: Wrote {len(content)} chars ({len(content.splitlines())} lines) to {p}"
+        diag_note = _post_edit_diagnostics(p)
+        return f"OK: Wrote {len(content)} chars ({len(content.splitlines())} lines) to {p}{diag_note}"
     except Exception as exc:
         return f"ERROR writing file: {exc}"
 
 
 def tool_edit_file(path: str, target: str, replacement: str, replace_all: bool = False) -> str:
-    """Apply an exact search-and-replace edit to an existing file and return a unified diff."""
+    """Apply a search-and-replace edit (exact or whitespace-relaxed) and return diff + diagnostics."""
     p = Path(path).expanduser()
     if not p.exists():
         return f"ERROR: File not found: {p}"
@@ -233,18 +314,32 @@ def tool_edit_file(path: str, target: str, replacement: str, replace_all: bool =
         return f"ERROR reading file: {exc}"
 
     count = original.count(target)
-    if count == 0:
-        return (
-            f"ERROR: Target block not found in {p}. "
-            "Read the file first with read_file to copy exact whitespace and indentation."
-        )
     if count > 1 and not replace_all:
         return (
             f"ERROR: Target matched {count} times in {p}. "
             "Include more surrounding context lines to make target unique, or pass replace_all=True."
         )
 
-    updated = original.replace(target, replacement) if replace_all else original.replace(target, replacement, 1)
+    if count >= 1:
+        updated = original.replace(target, replacement) if replace_all else original.replace(target, replacement, 1)
+        applied_count = count if replace_all else 1
+    else:
+        updated_relaxed, relaxed_count, err_kind = _apply_relaxed_line_edit(
+            original, target, replacement, replace_all=replace_all
+        )
+        if err_kind == "ambiguous":
+            return (
+                f"ERROR: Target matched {relaxed_count} times (whitespace-normalized) in {p}. "
+                "Include more surrounding context lines to make target unique, or pass replace_all=True."
+            )
+        if updated_relaxed is None:
+            return (
+                f"ERROR: Target block not found in {p}. "
+                "Read the file first with read_file to copy exact whitespace and indentation."
+            )
+        updated = updated_relaxed
+        applied_count = relaxed_count
+
     if updated == original:
         return f"No changes made to {p} (replacement matched existing text)."
 
@@ -263,7 +358,8 @@ def tool_edit_file(path: str, target: str, replacement: str, replace_all: bool =
         )
     )
     diff_text = "".join(diff_lines) if diff_lines else "(updated)"
-    return _truncate(f"OK: Edited {p} ({count if replace_all else 1} replacement(s)).\n{diff_text}")
+    diag_note = _post_edit_diagnostics(p)
+    return _truncate(f"OK: Edited {p} ({applied_count} replacement(s)).\n{diff_text}{diag_note}")
 
 
 def tool_grep_search(
@@ -1201,6 +1297,35 @@ TOOL_SCHEMAS = [
         },
     },
 ]
+
+
+_SSH_TOOL_NAMES = {"ssh_hosts", "ssh_exec", "ssh_read_file", "ssh_list_dir", "ssh_scp", "ssh_screenshot"}
+_DISCORD_TOOL_NAMES = {"discord_inspect", "discord_send"}
+_JELLYFIN_TOOL_NAMES = {"jellyfin_query"}
+_MCP_TOOL_NAMES = {"mcp_list_servers", "mcp_list_tools", "mcp_call"}
+
+
+def get_active_tool_schemas() -> list[dict[str, Any]]:
+    """Return configured/available tool schemas, pruning unconfigured external bridges to save prefill tokens."""
+    world = get_world_readiness()
+    hidden: set[str] = set()
+    ssh_hosts = world.get("ssh", {}).get("hosts") or []
+    if not ssh_hosts:
+        hidden.update(_SSH_TOOL_NAMES)
+    if not world.get("discord", {}).get("ready"):
+        hidden.update(_DISCORD_TOOL_NAMES)
+    if not world.get("jellyfin", {}).get("ready"):
+        hidden.update(_JELLYFIN_TOOL_NAMES)
+    vf = world.get("visual_feedback", {})
+    if not vf.get("local_blender") and not ssh_hosts:
+        hidden.add("render_blender_preview")
+    if not vf.get("web_preview_ready"):
+        hidden.add("web_preview")
+    if not MCP_HUB.servers:
+        hidden.update(_MCP_TOOL_NAMES)
+    if not hidden:
+        return list(TOOL_SCHEMAS)
+    return [s for s in TOOL_SCHEMAS if s.get("function", {}).get("name") not in hidden]
 
 
 def execute_tool_call(name: str, raw_arguments: Any) -> str:

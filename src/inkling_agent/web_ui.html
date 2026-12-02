@@ -634,7 +634,7 @@
       </header>
 
       <section class="feed" id="feed" aria-label="Conversation" aria-live="polite">
-        <div class="msg">
+        <div class="msg" data-intro="1">
           <div class="msg-role">System</div>
           <div class="answer-block">Ready. Enter a coding task, paste or attach an image, or run a slash command (<code>/help</code>, <code>/mode ask</code>, <code>/diff</code>, <code>/undo</code>, <code>/compact</code>).</div>
         </div>
@@ -644,6 +644,7 @@
 
       <footer class="composer-wrap">
         <div class="activity-bar" id="activityStatus" aria-live="polite">Status: Ready</div>
+        <div id="queueStrip" class="hints" style="margin-bottom:8px;display:none;"></div>
         <div id="imageStrip" class="hints" style="margin-bottom:8px;display:none;"></div>
         <div class="composer">
           <input type="file" id="imageInput" accept="image/*" multiple class="sr-only" aria-label="Upload image files" />
@@ -667,6 +668,8 @@
 
   <script>
     let activeController = null;
+    let serverIsBusy = false;
+    let queuedFollowups = [];
     let defaultsApplied = false;
     let feedHydrated = false;
     let busyTimer = null;
@@ -1206,6 +1209,52 @@
       return stack;
     }
 
+    function renderQueueStrip() {
+      const strip = document.getElementById("queueStrip");
+      if (!strip) return;
+      if (!queuedFollowups.length) {
+        strip.style.display = "none";
+        strip.innerHTML = "";
+        return;
+      }
+      strip.style.display = "flex";
+      const items = queuedFollowups.map((q, idx) =>
+        `<span class="meta-text">Queued #${idx + 1}: "${esc(q.preview)}"</span>`
+        + `<button type="button" class="hint-btn" onclick="cancelQueuedFollowup('${esc(q.id)}')">Cancel</button>`
+      ).join(" ");
+      strip.innerHTML = items;
+    }
+
+    async function cancelQueuedFollowup(id) {
+      try {
+        const res = await fetch("api/queue/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          queuedFollowups = data.queued || [];
+          renderQueueStrip();
+        }
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    function updateComposerButtons() {
+      const sendBtn = document.getElementById("sendBtn");
+      const stopBtn = document.getElementById("stopBtn");
+      const busy = Boolean(activeController || serverIsBusy);
+      if (sendBtn) {
+        sendBtn.disabled = false;
+        sendBtn.textContent = busy ? "Queue" : "Send";
+      }
+      if (stopBtn) {
+        stopBtn.disabled = !activeController;
+      }
+    }
+
     function renderImageStrip() {
       const strip = document.getElementById("imageStrip");
       if (!attachedImages.length) {
@@ -1244,10 +1293,11 @@
     function resetFeedToIntro() {
       const feed = document.getElementById("feed");
       feed.innerHTML = "";
-      appendMsg(
+      const stack = appendMsg(
         "System",
         "Ready. Enter a coding task, paste or attach an image, or run a slash command (`/help`, `/mode ask`, `/diff`, `/undo`, `/compact`)."
       );
+      if (stack && stack.parentElement) stack.parentElement.dataset.intro = "1";
     }
 
     function syncFeedFromServer(messages, forceRebuild) {
@@ -1338,6 +1388,11 @@
           defaultsApplied = true;
         }
 
+        serverIsBusy = Boolean(st.is_busy);
+        queuedFollowups = st.queued_followups || [];
+        renderQueueStrip();
+        updateComposerButtons();
+
         if (!activeController) {
           const synced = syncFeedFromServer(st.messages || [], forceFeedRebuild);
           if (st.pending_approval) {
@@ -1351,7 +1406,6 @@
               setActivityStatus("Ready");
             }
           }
-          document.getElementById("sendBtn").disabled = Boolean(st.is_busy);
           if (st.is_busy) {
             clearTimeout(busyTimer);
             busyTimer = setTimeout(() => refreshStatus(false), 600);
@@ -1438,32 +1492,68 @@
       }
     }
 
+    function buildChatRequestPayload(msg, imagesToSend) {
+      return {
+        message: msg,
+        images: imagesToSend,
+        tools_enabled: document.getElementById("optTools").checked,
+        show_thinking: document.getElementById("optThinking").checked,
+        temperature: parseFloat(document.getElementById("optTemp").value),
+        top_p: parseFloat(document.getElementById("optTopP").value),
+        max_tokens: parseInt(document.getElementById("optMaxTokens").value, 10),
+        max_tool_steps: parseInt(document.getElementById("optMaxSteps").value, 10),
+      };
+    }
+
+    async function queueFollowup(msg, imagesToSend) {
+      try {
+        const res = await fetch("api/queue", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(buildChatRequestPayload(msg, imagesToSend)),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        queuedFollowups = data.queued || [];
+        renderQueueStrip();
+      } catch (err) {
+        setActivityStatus(`Queue error: ${err.message || err}`);
+      }
+    }
+
     async function sendCurrent() {
       const input = document.getElementById("promptInput");
       const msg = input.value.trim();
       if (!msg && !attachedImages.length) return;
       input.value = "";
 
-      if (msg.startsWith("/")) {
-        await runCommand(msg);
-        return;
-      }
-
       const imagesToSend = attachedImages.map(i => i.dataUrl);
       attachedImages = [];
       renderImageStrip();
+
+      if (activeController || serverIsBusy) {
+        await queueFollowup(msg || "Describe the attached image(s).", imagesToSend);
+        return;
+      }
+
+      if (msg.startsWith("/") && !imagesToSend.length) {
+        await runCommand(msg);
+        return;
+      }
 
       await streamChatRequest(msg || "Describe the attached image(s).", imagesToSend);
     }
 
     async function streamChatRequest(msg, imagesToSend) {
+      const feedEl = document.getElementById("feed");
+      const introEl = feedEl.querySelector('.msg[data-intro="1"]');
+      if (introEl) introEl.remove();
+
       appendMsg("user", msg + (imagesToSend.length ? `\n[Attached ${imagesToSend.length} image(s)]` : ""));
-      const stack = appendMsg("assistant", "");
-      const sendBtn = document.getElementById("sendBtn");
-      const stopBtn = document.getElementById("stopBtn");
-      sendBtn.disabled = true;
-      stopBtn.disabled = false;
+      let stack = appendMsg("assistant", "");
       activeController = new AbortController();
+      serverIsBusy = true;
+      updateComposerButtons();
       setActivityStatus("Connecting to model...");
 
       try {
@@ -1471,16 +1561,7 @@
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: activeController.signal,
-          body: JSON.stringify({
-            message: msg,
-            images: imagesToSend,
-            tools_enabled: document.getElementById("optTools").checked,
-            show_thinking: document.getElementById("optThinking").checked,
-            temperature: parseFloat(document.getElementById("optTemp").value),
-            top_p: parseFloat(document.getElementById("optTopP").value),
-            max_tokens: parseInt(document.getElementById("optMaxTokens").value, 10),
-            max_tool_steps: parseInt(document.getElementById("optMaxSteps").value, 10),
-          }),
+          body: JSON.stringify(buildChatRequestPayload(msg, imagesToSend)),
         });
 
         const reader = res.body.getReader();
@@ -1507,8 +1588,17 @@
                   document.getElementById("topTelemetry").textContent = `live: ${liveTxt}`;
                   setMsgStats(stack, payload, true);
                 }
-                const feed = document.getElementById("feed");
-                feed.scrollTop = feed.scrollHeight;
+                feedEl.scrollTop = feedEl.scrollHeight;
+              } else if (payload.type === "next_turn") {
+                queuedFollowups = payload.queued || [];
+                renderQueueStrip();
+                appendMsg("user", payload.text || "");
+                stack = appendMsg("assistant", "");
+                setActivityStatus("Running queued follow-up...");
+                feedEl.scrollTop = feedEl.scrollHeight;
+              } else if (payload.type === "queued") {
+                queuedFollowups = payload.queued || [];
+                renderQueueStrip();
               } else if (payload.type === "approval") {
                 setActivityStatus(`Waiting for approval: ${payload.tool}`);
                 showApproval(payload);
@@ -1533,9 +1623,9 @@
         setActivityStatus(err.name === "AbortError" ? "Stopped by user" : "Error");
       } finally {
         document.getElementById("approvalMount").innerHTML = "";
-        sendBtn.disabled = false;
-        stopBtn.disabled = true;
         activeController = null;
+        serverIsBusy = false;
+        updateComposerButtons();
         await refreshStatus();
         setActivityStatus("Ready");
       }

@@ -80,6 +80,15 @@ class TestTierAndServerConfig(unittest.TestCase):
         cmd, health_url, env = build_server_command(cfg)
         self.assertIn("--jinja", cmd)
         self.assertIn("-hf", cmd)
+        self.assertIn("-np", cmd)
+        self.assertIn("1", cmd)
+        self.assertIn("-b", cmd)
+        self.assertIn("2048", cmd)
+        self.assertIn("-ub", cmd)
+        self.assertIn("512", cmd)
+        self.assertIn("-ctk", cmd)
+        self.assertIn("q8_0", cmd)
+        self.assertIn("-ctv", cmd)
         self.assertEqual(health_url, "http://127.0.0.1:8000/health")
         self.assertIsNone(env)
 
@@ -616,6 +625,225 @@ class TestCustomWebWorkbench(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_followup_queue_runs_next_turn_without_erasing(self):
+        import requests
+
+        html = (REPO_ROOT / "src" / "inkling_agent" / "web_ui.html").read_text(encoding="utf-8")
+        self.assertIn("queueFollowup", html)
+        self.assertIn("renderQueueStrip", html)
+        self.assertIn("cancelQueuedFollowup", html)
+        self.assertIn("next_turn", html)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mock_client = MagicMock()
+            round1_tc = [_make_chunk(tool_calls=[{"index": 0, "id": "tc1", "name": "run_python", "arguments": '{"code": "2 + 2"}'}])]
+            round1_final = [_make_chunk(content="Turn 1 done.")]
+            round2_followup = [_make_chunk(content="Follow-up answered and resuming prior task.")]
+            mock_client.chat.completions.create.side_effect = [
+                iter(round1_tc),
+                iter(round1_final),
+                iter(round2_followup),
+            ]
+
+            cfg = {
+                "tier": "L4_24GB",
+                "backend": "llama",
+                "api_base_url": "http://127.0.0.1:8000/v1",
+                "context_len": 32768,
+                "default_temp": 0.6,
+                "default_top_p": 1.0,
+            }
+            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+            harness = CodingHarness(agent=agent, workdir=tmp, mode="ask")
+            harness.auto_save_sessions = False
+            srv = create_web_server(agent=agent, harness=harness, host="127.0.0.1", port=0, quiet=True)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+
+            try:
+                base = f"http://127.0.0.1:{port}"
+                events: list[dict] = []
+                resp = requests.post(
+                    f"{base}/api/chat",
+                    json={"message": "Start Turn 1", "tools_enabled": True},
+                    stream=True,
+                    timeout=10,
+                )
+                for raw_line in resp.iter_lines():
+                    if not raw_line:
+                        continue
+                    line = raw_line.decode("utf-8").strip()
+                    if not line.startswith("data: "):
+                        continue
+                    ev = json.loads(line[6:])
+                    events.append(ev)
+                    if ev["type"] == "approval":
+                        # While Turn 1 is paused/active, queue two follow-ups and cancel one
+                        q1 = requests.post(f"{base}/api/queue", json={"message": "Quick follow-up", "tools_enabled": False}, timeout=5).json()
+                        q2 = requests.post(f"{base}/api/queue", json={"message": "Cancel me", "tools_enabled": False}, timeout=5).json()
+                        self.assertEqual(len(q2["queued"]), 2)
+                        c_res = requests.post(f"{base}/api/queue/cancel", json={"id": q2["queued"][1]["id"]}, timeout=5).json()
+                        self.assertEqual(len(c_res["queued"]), 1)
+                        self.assertEqual(c_res["queued"][0]["id"], q1["id"])
+                        requests.post(f"{base}/api/approve", json={"id": ev["id"], "decision": "y"}, timeout=5)
+
+                ev_types = [e["type"] for e in events]
+                self.assertIn("next_turn", ev_types)
+                self.assertEqual(ev_types.count("done"), 2)
+
+                st_after = requests.get(f"{base}/api/status", timeout=5).json()
+                self.assertFalse(st_after["is_busy"])
+                self.assertEqual(st_after["queued_followups"], [])
+                texts = [m["text"] for m in st_after["messages"]]
+                self.assertTrue(any("Start Turn 1" in x for x in texts))
+                self.assertTrue(any("Turn 1 done." in x for x in texts))
+                self.assertTrue(any("Quick follow-up" in x for x in texts))
+                self.assertTrue(any("Follow-up answered" in x for x in texts))
+
+                # Queued follow-up prompt includes continuity hint so the model resumes prior work
+                followup_call_msgs = mock_client.chat.completions.create.call_args_list[2].kwargs["messages"]
+                self.assertIn("[QUEUED FOLLOW-UP]", followup_call_msgs[-1]["content"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+    def test_kv_cache_prefix_stable_and_tool_pruning(self):
+        import os
+        from inkling_agent.tools import get_active_tool_schemas, set_session_todos
+
+        prev_servers = MCP_HUB.servers
+        try:
+            MCP_HUB.servers = {}
+            with patch.dict(os.environ, {}, clear=False):
+                for k in ("SSH_HOSTS_JSON", "SSH_HOSTS", "DISCORD_BOT_TOKEN", "DISCORD_TOKEN", "JELLYFIN_URL", "JELLYFIN_API_KEY", "JELLYFIN_TOKEN"):
+                    os.environ.pop(k, None)
+                with patch("inkling_agent.world.get_secret", return_value=None), \
+                     patch("inkling_agent.world._has_playwright", return_value=False), \
+                     patch("inkling_agent.world._detect_browser_binary", return_value=None), \
+                     patch("inkling_agent.world.shutil.which", return_value=None):
+                    pruned = get_active_tool_schemas()
+                    pruned_names = {s["function"]["name"] for s in pruned}
+                    self.assertLess(len(pruned_names), len(TOOL_SCHEMAS))
+                    for hidden in ("ssh_exec", "discord_send", "jellyfin_query", "render_blender_preview", "web_preview", "mcp_call"):
+                        self.assertNotIn(hidden, pruned_names)
+                    self.assertIn("run_python", pruned_names)
+
+                with patch.dict(
+                    os.environ,
+                    {
+                        "SSH_HOSTS_JSON": '{"deck": "deck@1.2.3.4"}',
+                        "DISCORD_BOT_TOKEN": "tok",
+                        "JELLYFIN_URL": "https://jf.example",
+                        "JELLYFIN_API_KEY": "jfkey",
+                    },
+                    clear=False,
+                ), patch("inkling_agent.world._has_playwright", return_value=True):
+                    expanded_names = {s["function"]["name"] for s in get_active_tool_schemas()}
+                    for active in ("ssh_exec", "discord_send", "jellyfin_query", "render_blender_preview", "web_preview"):
+                        self.assertIn(active, expanded_names)
+
+            # Verify system prompt & tool schemas stay byte-identical across turns even when todos & mode change
+            with tempfile.TemporaryDirectory() as tmp:
+                mock_client = MagicMock()
+                mock_client.chat.completions.create.side_effect = [
+                    iter([_make_chunk(content="Turn 1 reply.")]),
+                    iter([_make_chunk(content="Turn 2 reply.")]),
+                ]
+                cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+                agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+                harness = CodingHarness(agent=agent, workdir=tmp, mode="auto")
+                harness.auto_save_sessions = False
+
+                set_session_todos([{"title": "Step A", "status": "in_progress"}])
+                _ = list(harness.stream_turn("First task"))
+
+                set_session_todos([{"title": "Step A", "status": "completed"}, {"title": "Step B", "status": "in_progress"}])
+                harness.mode = "plan"
+                _ = list(harness.stream_turn("Second task"))
+
+                call1 = mock_client.chat.completions.create.call_args_list[0].kwargs
+                call2 = mock_client.chat.completions.create.call_args_list[1].kwargs
+                self.assertEqual(call1["messages"][0], call2["messages"][0])
+                self.assertEqual(call1["tools"], call2["tools"])
+                self.assertNotIn("[ACTIVE TASK CHECKLIST]", call2["messages"][0]["content"])
+                self.assertIn("[ACTIVE TASK CHECKLIST]", call2["messages"][-1]["content"])
+                self.assertIn("Mode: `plan`", call2["messages"][-1]["content"])
+        finally:
+            set_session_todos([])
+            MCP_HUB.servers = prev_servers
+
+    def test_intelligence_upgrades_edit_truncation_masking_and_verify_gate(self):
+        from inkling_agent.agent import _mask_stale_tool_results
+        from inkling_agent.tools import _truncate
+
+        # 1. Head+tail truncation preserves both start and trailing failure summary
+        long_out = "HEAD_MARKER\n" + ("x" * 9000) + "\nTAIL_ERROR_MARKER"
+        clipped = _truncate(long_out, limit=1000)
+        self.assertIn("HEAD_MARKER", clipped)
+        self.assertIn("TAIL_ERROR_MARKER", clipped)
+        self.assertIn("truncated", clipped)
+
+        # 2. edit_file whitespace-relaxed fallback + automatic diagnostics
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "calc.py"
+            p.write_text("class Calc:\n    def add(self, a, b):\n        return a - b\n", encoding="utf-8")
+
+            # Missing leading indentation on target still matches uniquely & preserves indentation
+            edit_ok = execute_tool_call(
+                "edit_file",
+                json.dumps({
+                    "path": str(p),
+                    "target": "def add(self, a, b):\n    return a - b",
+                    "replacement": "def add(self, a, b):\n    return a + b",
+                }),
+            )
+            self.assertIn("OK: Edited", edit_ok)
+            self.assertIn("[diagnostics] 0 issues", edit_ok)
+            self.assertIn("        return a + b", p.read_text(encoding="utf-8"))
+
+            # Broken syntax triggers automatic [syntax] diagnostics right inside edit_file output
+            edit_bad = execute_tool_call(
+                "edit_file",
+                json.dumps({
+                    "path": str(p),
+                    "target": "def add(self, a, b):",
+                    "replacement": "def add(self, a, b)",
+                }),
+            )
+            self.assertIn("[syntax]", edit_bad)
+
+            # 3. Verification gate catches unfixed syntax error before CodingHarness finishes
+            round1 = [_make_chunk(tool_calls=[{"index": 0, "id": "t1", "name": "write_file", "arguments": json.dumps({"path": str(p), "content": "def broken(:\n    pass\n"})}])]
+            round2 = [_make_chunk(content="Done!")]  # Model tries to finish with syntax error
+            round3 = [_make_chunk(tool_calls=[{"index": 0, "id": "t2", "name": "write_file", "arguments": json.dumps({"path": str(p), "content": "def fixed():\n    return 1\n"})}])]
+            round4 = [_make_chunk(content="Fixed syntax and verified.")]
+
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.side_effect = [
+                iter(round1),
+                iter(round2),
+                iter(round3),
+                iter(round4),
+            ]
+            cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+            harness = CodingHarness(agent=agent, workdir=tmp, mode="auto")
+            harness.auto_save_sessions = False
+            out = list(harness.stream_turn("Write broken.py"))[-1]
+            self.assertIn("Fixed syntax and verified.", out)
+            self.assertEqual(mock_client.chat.completions.create.call_count, 4)
+            nudge_msgs = mock_client.chat.completions.create.call_args_list[2].kwargs["messages"]
+            self.assertTrue(any("[VERIFICATION GATE]" in str(m.get("content", "")) for m in nudge_msgs))
+
+        # 4. Stale tool-result masking triggers only when char_budget is exceeded
+        msgs = [{"role": "system", "content": "sys"}]
+        for i in range(6):
+            msgs.append({"role": "tool", "name": "read_file", "content": f"line0_{i}\n" + ("a" * 6000)})
+        _mask_stale_tool_results(msgs, keep_recent_tools=2, char_budget=15000)
+        self.assertIn("omitted", msgs[1]["content"])
+        self.assertGreater(len(msgs[-1]["content"]), 5000)
 
 
 class TestAdvancedHarnessCapabilities(unittest.TestCase):

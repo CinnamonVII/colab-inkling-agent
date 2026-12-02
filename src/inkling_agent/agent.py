@@ -9,12 +9,17 @@ from typing import Any, Callable, Iterator
 
 from openai import OpenAI
 
-from .agent_stack import load_skills_index_context, maybe_sync_agent_stack
+from .agent_stack import (
+    AGENT_STACK_CONFIG,
+    load_skills_index_context,
+    maybe_sync_agent_stack,
+    select_relevant_skills_hint,
+)
 from .feedback import pop_pending_visuals
 from .mcp_hub import MCP_HUB
-from .memory import load_memory_context
+from .memory import MEMORY_CONFIG, load_memory_context
 from .telemetry import load_self_knowledge_context
-from .tools import TOOL_SCHEMAS, encode_image_data_url, execute_tool_call, pop_pending_images
+from .tools import TOOL_SCHEMAS, encode_image_data_url, execute_tool_call, get_active_tool_schemas, pop_pending_images
 from .world import load_world_context
 
 DEFAULT_SYSTEM_PROMPT = (
@@ -27,7 +32,8 @@ DEFAULT_SYSTEM_PROMPT = (
     "1. Inspect before editing (`code_outline`/`read_file`/`grep_search`). Use tools directly instead of narrating what you will do.\n"
     "2. After building UIs, charts, or Blender scenes, visually verify them with `web_preview`, `render_blender_preview`, or `view_image`.\n"
     "3. Keep continuity alive via `memory_profile_set`/`memory_fact_set`/`memory_journal_add`, check real bridges with `world_status`, and audit what works with `self_reflect`/`self_log_lesson`.\n"
-    "4. Base every claim strictly on observed tool outputs."
+    "4. Base every claim strictly on observed tool outputs.\n"
+    "5. Batch independent read-only calls (`read_file`, `grep_search`, `code_outline`) in parallel and verify code edits with diagnostics/tests."
 )
 
 _RAW_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -96,8 +102,14 @@ def extract_fallback_tool_calls(text: str, step_idx: int) -> list[dict[str, Any]
     return parsed
 
 
-def _build_user_content(prompt: Any, images: list[str] | None = None) -> Any:
+def _build_user_content(
+    prompt: Any,
+    images: list[str] | None = None,
+    turn_context: str = "",
+) -> Any:
     text = extract_text(prompt)
+    if turn_context:
+        text = f"{text}\n\n{turn_context}" if text else turn_context
     if not images:
         return text
     parts: list[dict[str, Any]] = [{"type": "text", "text": text}]
@@ -107,6 +119,27 @@ def _build_user_content(prompt: Any, images: list[str] | None = None) -> Any:
         data_url = encode_image_data_url(img)
         parts.append({"type": "image_url", "image_url": {"url": data_url}})
     return parts if len(parts) > 1 else text
+
+
+def build_stable_system_prompt(
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT,
+    extra_system_context: str = "",
+    include_memory: bool = True,
+) -> str:
+    """Build the cacheable system prompt prefix (omitting fast-changing per-turn state)."""
+    system_sections = [system_prompt]
+    if extra_system_context:
+        system_sections.append(extra_system_context)
+    if include_memory:
+        for block in (
+            load_memory_context(),
+            load_world_context(),
+            load_skills_index_context(),
+            MCP_HUB.load_index_context(),
+        ):
+            if block:
+                system_sections.append(block)
+    return "\n\n".join(system_sections)
 
 
 def _create_stream(client: Any, req_kwargs: dict[str, Any]):
@@ -120,6 +153,31 @@ def _create_stream(client: Any, req_kwargs: dict[str, Any]):
         if "stream_options" in str(exc).lower():
             return client.chat.completions.create(**req_kwargs)
         raise
+
+
+def _mask_stale_tool_results(
+    messages: list[dict[str, Any]],
+    keep_recent_tools: int = 4,
+    char_budget: int = 28000,
+) -> None:
+    """Compact oldest oversized tool outputs only when total tool payload exceeds `char_budget`."""
+    tool_indices = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
+    if len(tool_indices) <= keep_recent_tools:
+        return
+    total_tool_chars = sum(len(str(messages[i].get("content", ""))) for i in tool_indices)
+    if total_tool_chars <= char_budget:
+        return
+    for idx in tool_indices[:-keep_recent_tools]:
+        content = str(messages[idx].get("content", ""))
+        if len(content) <= 1200:
+            continue
+        tname = messages[idx].get("name", "tool")
+        first_line = content.splitlines()[0][:160] if content else ""
+        summary = f"[Earlier `{tname}` output omitted ({len(content)} chars): {first_line}]"
+        total_tool_chars -= len(content) - len(summary)
+        messages[idx]["content"] = summary
+        if total_tool_chars <= char_budget:
+            break
 
 
 def stream_agent(
@@ -139,33 +197,55 @@ def stream_agent(
     extra_system_context: str = "",
     images: list[str] | None = None,
     stats_out: dict[str, Any] | None = None,
+    stable_system_prompt: str | None = None,
+    turn_context: str = "",
+    tool_schemas: list[dict[str, Any]] | None = None,
+    verify_before_finish: Callable[[], str | None] | None = None,
 ) -> Iterator[str]:
     """Run a streaming OpenAI tool-calling loop, yielding strictly monotonic cumulative text."""
     maybe_sync_agent_stack()
 
-    system_sections = [system_prompt]
-    if extra_system_context:
-        system_sections.append(extra_system_context)
+    full_system_prompt = (
+        stable_system_prompt
+        if stable_system_prompt is not None
+        else build_stable_system_prompt(
+            system_prompt=system_prompt,
+            extra_system_context=extra_system_context,
+            include_memory=include_memory,
+        )
+    )
+    turn_sections: list[str] = []
+    if turn_context:
+        turn_sections.append(turn_context)
     if include_memory:
-        for block in (
-            load_memory_context(),
-            load_world_context(),
-            load_self_knowledge_context(),
-            load_skills_index_context(),
-            MCP_HUB.load_index_context(),
-        ):
-            if block:
-                system_sections.append(block)
-    full_system_prompt = "\n\n".join(system_sections)
+        skill_hint = select_relevant_skills_hint(extract_text(prompt))
+        if skill_hint:
+            turn_sections.append(skill_hint)
+        self_ctx = load_self_knowledge_context()
+        if self_ctx:
+            turn_sections.append(self_ctx)
+    effective_turn_ctx = "\n\n".join(turn_sections)
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": full_system_prompt}]
     messages.extend(normalize_history(history))
-    messages.append({"role": "user", "content": _build_user_content(prompt, images=images)})
+    messages.append(
+        {
+            "role": "user",
+            "content": _build_user_content(prompt, images=images, turn_context=effective_turn_ctx),
+        }
+    )
+
+    active_tools = (
+        (tool_schemas if tool_schemas is not None else get_active_tool_schemas())
+        if tools_enabled
+        else None
+    )
 
     exec_fn = tool_executor or execute_tool_call
     transcript_prefix = ""
     steps_limit = max(1, int(max_tool_steps)) if tools_enabled else 1
     last_failed_call: tuple[str, str] | None = None
+    verification_nudges = 0
 
     t0 = time.perf_counter()
     first_token_t: float | None = None
@@ -205,8 +285,8 @@ def stream_agent(
                 "top_p": float(top_p),
                 "stream": True,
             }
-            if tools_enabled:
-                req_kwargs["tools"] = TOOL_SCHEMAS
+            if active_tools:
+                req_kwargs["tools"] = active_tools
                 req_kwargs["tool_choice"] = "auto"
 
             stream = _create_stream(client, req_kwargs)
@@ -291,6 +371,18 @@ def stream_agent(
                     transcript_prefix += "\n"
 
             if not ordered_tool_calls:
+                if (
+                    verify_before_finish is not None
+                    and verification_nudges < 1
+                    and finish_reason != "length"
+                    and step < steps_limit - 1
+                ):
+                    issue_note = verify_before_finish()
+                    if issue_note:
+                        verification_nudges += 1
+                        messages.append({"role": "assistant", "content": answer_buf or ""})
+                        messages.append({"role": "user", "content": issue_note})
+                        continue
                 if finish_reason == "length":
                     trunc_note = f"\n\n[Truncated at max_tokens={int(max_tokens)}: increase Max Tokens in Settings if the answer was cut short.]"
                     yield (transcript_prefix or "(truncated before output)") + trunc_note
@@ -345,10 +437,12 @@ def stream_agent(
                 preview = (
                     tool_output
                     if len(tool_output) <= 1200
-                    else tool_output[:1200] + "\n... [preview truncated]"
+                    else tool_output[:400] + "\n... [preview truncated] ...\n" + tool_output[-750:]
                 )
                 transcript_prefix += f"[Tool Result]\n```text\n{preview}\n```\n\n"
                 yield transcript_prefix
+
+            _mask_stale_tool_results(messages)
 
             attached_visuals = pop_pending_visuals()
             if attached_visuals:
@@ -445,6 +539,35 @@ class ToolAgent:
         self.model_name = model_name
         self.client = client or OpenAI(base_url=config["api_base_url"], api_key="colab-local")
         self.last_stats: dict[str, Any] = {}
+        self._prompt_cache_key: tuple[Any, ...] | None = None
+        self._cached_system_prompt: str | None = None
+        self._cached_tool_schemas: list[dict[str, Any]] | None = None
+
+    def invalidate_prompt_cache(self) -> None:
+        """Reset cached system prompt and active tool schemas (e.g. after /sync, /clear, /compact)."""
+        self._prompt_cache_key = None
+        self._cached_system_prompt = None
+        self._cached_tool_schemas = None
+
+    def _ensure_prompt_cache(self, kwargs: dict[str, Any]) -> None:
+        sys_prompt = kwargs.get("system_prompt", DEFAULT_SYSTEM_PROMPT)
+        extra_ctx = kwargs.get("extra_system_context", "")
+        include_mem = kwargs.get("include_memory", True)
+        cache_key = (
+            sys_prompt,
+            extra_ctx,
+            bool(include_mem),
+            str(MEMORY_CONFIG.memory_dir),
+            str(AGENT_STACK_CONFIG.skills_dir),
+        )
+        if self._prompt_cache_key != cache_key or self._cached_system_prompt is None:
+            self._cached_system_prompt = build_stable_system_prompt(
+                system_prompt=sys_prompt,
+                extra_system_context=extra_ctx,
+                include_memory=bool(include_mem),
+            )
+            self._cached_tool_schemas = get_active_tool_schemas()
+            self._prompt_cache_key = cache_key
 
     def _with_sampling_defaults(self, kwargs: dict[str, Any]) -> dict[str, Any]:
         merged = dict(kwargs)
@@ -454,6 +577,12 @@ class ToolAgent:
             merged["top_p"] = float(self.config["default_top_p"])
         if merged.get("stats_out") is None:
             merged["stats_out"] = self.last_stats
+        if merged.get("stable_system_prompt") is None:
+            self._ensure_prompt_cache(merged)
+            merged["stable_system_prompt"] = self._cached_system_prompt
+        if merged.get("tool_schemas") is None and merged.get("tools_enabled", True):
+            self._ensure_prompt_cache(merged)
+            merged["tool_schemas"] = self._cached_tool_schemas
         return merged
 
     def stream(self, prompt: Any, history: Any = None, **kwargs) -> Iterator[str]:

@@ -140,6 +140,29 @@ def run_eval_suite(agent: ToolAgent, quick: bool = False) -> dict[str, Any]:
                 ),
             )
 
+            # Case 5: Syntax diagnostics + repair + execution verification
+            broken_file = tmp_path / "broken_calc.py"
+            broken_file.write_text(
+                "def mul(a: int, b: int) -> int\n    return a * b\n",
+                encoding="utf-8",
+            )
+            _run_case(
+                "syntax_repair_and_verify",
+                (
+                    f"Run `code_diagnostics` on `{broken_file}`, fix any syntax error with `edit_file`, "
+                    f"and verify `python3 -c \"import sys; sys.path.insert(0, '{tmp_path}'); "
+                    f"import broken_calc; print(broken_calc.mul(6, 7))\"` prints 42."
+                ),
+                lambda txt, tools: (
+                    "code_diagnostics" in tools
+                    and ("edit_file" in tools or "write_file" in tools)
+                    and "def mul(a: int, b: int) -> int:" in broken_file.read_text(encoding="utf-8")
+                    and "42" in txt,
+                    f"tools={tools}, fixed={'-> int:' in broken_file.read_text(encoding='utf-8')}",
+                ),
+                max_steps=6,
+            )
+
     passed_count = sum(1 for r in results if r.passed)
     avg_tps = (
         sum(r.tok_per_s for r in results if r.tok_per_s > 0)

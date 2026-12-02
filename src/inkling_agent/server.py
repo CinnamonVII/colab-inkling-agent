@@ -101,8 +101,16 @@ def build_server_command(config: dict) -> tuple[list[str], str, dict[str, str] |
             "on",
             "-c",
             str(ctx_len),
+            "-np",
+            "1",
+            "-b",
+            "2048",
+            "-ub",
+            "512",
             "--jinja",
         ]
+        if config.get("kv_cache_quant", True):
+            cmd.extend(["-ctk", "q8_0", "-ctv", "q8_0"])
         if config.get("enable_vision") is False:
             cmd.append("--no-mmproj")
         return cmd, f"http://127.0.0.1:{port}/health", None
@@ -168,6 +176,16 @@ def start_server(
         if proc.poll() is not None:
             log_file.flush()
             tail = log_file_path.read_text(encoding="utf-8", errors="replace")[-3000:]
+            if (
+                config.get("backend") == "llama"
+                and config.get("kv_cache_quant", True)
+                and any(tok in tail.lower() for tok in ("cache-type", "ctk", "ctv", "kv cache", "invalid argument"))
+            ):
+                print("KV cache q8_0 flags unsupported by this model/build; retrying llama serve with default f16 KV cache...")
+                log_file.close()
+                fallback_cfg = dict(config)
+                fallback_cfg["kv_cache_quant"] = False
+                return start_server(fallback_cfg, timeout_s=timeout_s, log_path=log_path)
             raise RuntimeError(f"Server exited early (code {proc.returncode}). Tail:\n{tail}")
 
         try:

@@ -401,11 +401,39 @@ def load_skills_index_context() -> str:
         if not entry.is_dir() or not skill_file.exists():
             continue
         _parsed_name, desc = parse_skill_frontmatter(skill_file.read_text(encoding="utf-8", errors="replace"))
-        short_desc = (desc[:160] + "...") if len(desc) > 160 else desc
-        items.append(f"- {entry.name}: {short_desc or 'Use read_skill to view instructions.'}")
+        short_desc = (desc[:90] + "...") if len(desc) > 90 else desc
+        items.append(f"- {entry.name}: {short_desc or 'Use read_skill.'}")
     if not items:
         return ""
     return "[SYNCED AGENT-STACK SKILLS (call `read_skill(name)` before following one)]\n" + "\n".join(items)
+
+
+def select_relevant_skills_hint(query: str, top_k: int = 3) -> str:
+    """Surface top query-relevant skills in the current turn without mutating the static system prefix."""
+    skills_dir = AGENT_STACK_CONFIG.skills_dir
+    if not skills_dir.exists():
+        return ""
+    tokens = {t for t in re.findall(r"[a-z0-9]{3,}", (query or "").lower())}
+    if not tokens:
+        return ""
+    scored: list[tuple[int, str, str]] = []
+    for entry in sorted(skills_dir.iterdir()):
+        skill_file = entry / "SKILL.md"
+        if not entry.is_dir() or not skill_file.exists():
+            continue
+        _parsed_name, desc = parse_skill_frontmatter(skill_file.read_text(encoding="utf-8", errors="replace"))
+        haystack = set(re.findall(r"[a-z0-9]{3,}", f"{entry.name} {desc}".lower()))
+        score = len(tokens & haystack)
+        # Boost direct skill-name token hits
+        name_tokens = set(re.findall(r"[a-z0-9]{3,}", entry.name.lower()))
+        score += 2 * len(tokens & name_tokens)
+        if score >= 2:
+            scored.append((score, entry.name, desc[:110]))
+    if not scored:
+        return ""
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    picks = [f"`{name}` ({desc})" for _, name, desc in scored[:top_k]]
+    return "[RELEVANT SKILLS FOR THIS TURN]\nConsider `read_skill(name)` for: " + "; ".join(picks)
 
 
 def _resolve_skill_dir(name: str) -> Path | None:

@@ -21,6 +21,7 @@ from .agent_stack import (
     sync_agent_stack,
     tool_list_skills,
 )
+from .code_intel import tool_code_diagnostics
 from .mcp_hub import tool_mcp_list_servers
 from .memory import (
     list_sessions,
@@ -181,15 +182,19 @@ class CodingHarness:
 
         return execute_tool_call(fn_name, raw_args)
 
-    def _build_extra_system_context(self) -> str:
-        sections: list[str] = [
-            f"[WORKSPACE & HARNESS MODE]\nWorking directory: `{self.workdir}` | Mode: `{self.mode}`"
-        ]
-        if self.mode == "plan":
-            sections.append("Mode is `plan` (read-only). Mutating tools are disabled; produce a concrete plan.")
+    def _build_static_system_context(self) -> str:
+        """Stable workspace + AGENTS.md prefix (kept invariant across turns for KV-cache hits)."""
+        sections: list[str] = [f"[WORKSPACE]\nWorking directory: `{self.workdir}`"]
         proj_docs = load_project_instructions(self.workdir)
         if proj_docs:
             sections.append(proj_docs)
+        return "\n\n".join(sections)
+
+    def _build_turn_state_context(self, extra_turn_context: str = "") -> str:
+        """Mutable per-turn state (mode, todos, follow-up hints) appended to the latest user turn."""
+        sections: list[str] = [f"[HARNESS MODE]\nMode: `{self.mode}`"]
+        if self.mode == "plan":
+            sections.append("Mode is `plan` (read-only). Mutating tools are disabled; produce a concrete plan.")
         todos = get_session_todos()
         if todos:
             markers = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
@@ -197,7 +202,12 @@ class CodingHarness:
                 "[ACTIVE TASK CHECKLIST]\n"
                 + "\n".join(f"{markers[t['status']]} {t['title']}" for t in todos)
             )
+        if extra_turn_context:
+            sections.append(extra_turn_context)
         return "\n\n".join(sections)
+
+    def _build_extra_system_context(self) -> str:
+        return self._build_static_system_context() + "\n\n" + self._build_turn_state_context()
 
     def estimated_context_tokens(self) -> int:
         msgs = [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT + "\n" + self._build_extra_system_context()}]
@@ -285,6 +295,8 @@ class CodingHarness:
             *recent,
         ]
         self._preserve_compacted_history = True
+        if hasattr(self.agent, "invalidate_prompt_cache"):
+            self.agent.invalidate_prompt_cache()
         try:
             memory_journal_add(
                 summary=summary_text[:900],
@@ -456,6 +468,8 @@ class CodingHarness:
             set_session_todos(data.get("todos") or [])
             if data.get("mode") in VALID_MODES:
                 self.mode = data["mode"]
+            if hasattr(self.agent, "invalidate_prompt_cache"):
+                self.agent.invalidate_prompt_cache()
             return False, f"Resumed `{self.session_id}` ({len(self.history)} msgs, mode={self.mode})."
         if cmd == "/eval":
             from .evals import run_eval_suite
@@ -473,11 +487,16 @@ class CodingHarness:
         if cmd == "/memory":
             return False, memory_list()
         if cmd == "/sync":
-            return False, sync_agent_stack(force=bool(arg == "force"), probe_mcp=True)
+            out = sync_agent_stack(force=bool(arg == "force"), probe_mcp=True)
+            if hasattr(self.agent, "invalidate_prompt_cache"):
+                self.agent.invalidate_prompt_cache()
+            return False, out
         if cmd == "/clear":
             self.history.clear()
             self._preserve_compacted_history = False
             set_session_todos([])
+            if hasattr(self.agent, "invalidate_prompt_cache"):
+                self.agent.invalidate_prompt_cache()
             return False, "Cleared conversation history and active task checklist."
         return False, f"Unknown command `{cmd}`. Type `/help` to list commands."
 
@@ -493,6 +512,7 @@ class CodingHarness:
         show_thinking: bool = True,
         max_tool_steps: int = 8,
         images: list[str] | None = None,
+        extra_system_context: str = "",
     ) -> Iterator[str]:
         """Run one harness turn (slash command OR streamed agent loop with auto-compaction)."""
         self.bind_hooks()
@@ -528,6 +548,32 @@ class CodingHarness:
                 prefix_notice = f"{compact_chunk}\n\n"
                 yield prefix_notice
 
+        static_ctx = self._build_static_system_context()
+        turn_ctx = self._build_turn_state_context(extra_system_context)
+        turn_edits_start = len(self.edit_history)
+
+        def _verify_edited_files() -> str | None:
+            recent_edits = self.edit_history[turn_edits_start:]
+            if not recent_edits:
+                return None
+            seen: list[Path] = []
+            for rec in recent_edits:
+                if rec.path not in seen and rec.path.exists():
+                    seen.append(rec.path)
+            issues: list[str] = []
+            for p in seen:
+                if p.suffix.lower() not in {".py", ".js", ".ts", ".tsx", ".jsx", ".json"}:
+                    continue
+                diag = tool_code_diagnostics(str(p))
+                if "0 diagnostics" not in diag:
+                    issues.append(diag)
+            if not issues:
+                return None
+            return (
+                "[VERIFICATION GATE] Diagnostics detected issues in file(s) edited during this turn. "
+                "Fix them before concluding:\n" + "\n".join(issues)
+            )
+
         final_step_text = ""
         for chunk_text in self.agent.stream(
             prompt=text_in,
@@ -540,8 +586,10 @@ class CodingHarness:
             show_thinking=show_thinking,
             max_tool_steps=max_tool_steps,
             tool_executor=self._guarded_execute,
-            extra_system_context=self._build_extra_system_context(),
+            extra_system_context=static_ctx,
+            turn_context=turn_ctx,
             images=images,
+            verify_before_finish=_verify_edited_files,
         ):
             final_step_text = chunk_text
             yield prefix_notice + chunk_text

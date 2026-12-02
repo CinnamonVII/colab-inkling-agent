@@ -100,6 +100,7 @@ def create_web_server(
         {"role": m.get("role", "assistant"), "text": m.get("content", "")}
         for m in active_harness.history
     ]
+    queued_followups: list[dict[str, Any]] = []
     live_state: dict[str, Any] = {
         "is_busy": False,
         "est_tokens": None,
@@ -113,6 +114,15 @@ def create_web_server(
     # Warm world/secret cache on the caller thread so HTTP worker threads never block on Colab userdata IPC
     get_world_readiness()
 
+    def _queued_summary() -> list[dict[str, str]]:
+        return [{"id": q["id"], "preview": q["preview"]} for q in queued_followups]
+
+    def _make_queue_item(req: dict[str, Any]) -> dict[str, Any]:
+        msg = str(req.get("message", ""))
+        imgs = req.get("images") or None
+        preview = (msg.strip() or f"[Attached {len(imgs or [])} image(s)]").replace("\n", " ")[:120]
+        return {"id": uuid.uuid4().hex[:8], "req": dict(req), "preview": preview}
+
     def _current_status() -> dict[str, Any]:
         payload = build_status_payload(active_harness)
         with state_lock:
@@ -123,6 +133,7 @@ def create_web_server(
             payload["live_completion_tokens"] = live_state["live_completion_tokens"]
             payload["live_elapsed_s"] = live_state["live_elapsed_s"]
             payload["pending_approval"] = live_state["pending_approval"]
+            payload["queued_followups"] = _queued_summary()
             if live_state["is_busy"] and live_state["est_tokens"] is not None:
                 payload["est_tokens"] = live_state["est_tokens"]
         return payload
@@ -243,6 +254,25 @@ def create_web_server(
                 self._send_json(HTTPStatus.OK, {"ok": True})
                 return
 
+            if path == "/api/queue":
+                item = _make_queue_item(req)
+                with state_lock:
+                    queued_followups.append(item)
+                    q_summary = _queued_summary()
+                self._send_json(HTTPStatus.OK, {"ok": True, "id": item["id"], "queued": q_summary})
+                return
+
+            if path == "/api/queue/cancel":
+                qid = str(req.get("id", "")).strip()
+                with state_lock:
+                    if qid:
+                        queued_followups[:] = [q for q in queued_followups if q["id"] != qid]
+                    else:
+                        queued_followups.clear()
+                    q_summary = _queued_summary()
+                self._send_json(HTTPStatus.OK, {"ok": True, "queued": q_summary})
+                return
+
             if path == "/api/chat":
                 self._handle_chat_sse(req)
                 return
@@ -250,7 +280,41 @@ def create_web_server(
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"})
 
         def _handle_chat_sse(self, req: dict[str, Any]) -> None:
+            with state_lock:
+                if live_state["is_busy"]:
+                    item = _make_queue_item(req)
+                    queued_followups.append(item)
+                    q_summary = _queued_summary()
+                    already_busy = True
+                else:
+                    live_state["is_busy"] = True
+                    q_summary = []
+                    already_busy = False
+
+            if already_busy:
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                frame = f"data: {json.dumps({'type': 'queued', 'queued': q_summary}, ensure_ascii=False)}\n\n".encode("utf-8")
+                try:
+                    self.wfile.write(f"{len(frame):x}\r\n".encode("ascii") + frame + b"\r\n0\r\n\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                return
+
             out_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+            followup_hint = (
+                "[QUEUED FOLLOW-UP]\n"
+                "The user submitted this follow-up while you were finishing the previous turn. "
+                "Address this follow-up clearly first, then continue and resume any unfinished task or in-progress checklist items from before."
+            )
 
             def _web_approval(fn_name: str, raw_args: str) -> str:
                 req_id = uuid.uuid4().hex[:10]
@@ -277,11 +341,9 @@ def create_web_server(
                     with state_lock:
                         live_state["pending_approval"] = None
 
-            def _worker() -> None:
-                orig_cb = active_harness.approval_cb
-                active_harness.approval_cb = _web_approval
-                user_msg = str(req.get("message", ""))
-                images_in = req.get("images") or None
+            def _run_single_turn(turn_req: dict[str, Any], is_followup: bool) -> None:
+                user_msg = str(turn_req.get("message", ""))
+                images_in = turn_req.get("images") or None
                 is_compact_cmd = user_msg.strip().lower().startswith("/compact")
                 user_display = user_msg + (f"\n[Attached {len(images_in)} image(s)]" if images_in else "")
                 ctx_len = int(active_harness.agent.config.get("context_len", 32768))
@@ -303,18 +365,23 @@ def create_web_server(
                     live_state["live_ttft_s"] = None
                     live_state["live_completion_tokens"] = 0
                     live_state["live_elapsed_s"] = 0.0
+                    q_now = _queued_summary()
+
+                if is_followup:
+                    out_q.put({"type": "next_turn", "role": "user", "text": user_display, "queued": q_now})
 
                 try:
                     for text in active_harness.stream_turn(
                         user_input=user_msg,
-                        system_prompt=str(req.get("system_prompt") or DEFAULT_SYSTEM_PROMPT),
-                        tools_enabled=bool(req.get("tools_enabled", True)),
-                        max_tokens=int(req.get("max_tokens", 8192)),
-                        temperature=req.get("temperature"),
-                        top_p=req.get("top_p"),
-                        show_thinking=bool(req.get("show_thinking", True)),
-                        max_tool_steps=int(req.get("max_tool_steps", 8)),
+                        system_prompt=str(turn_req.get("system_prompt") or DEFAULT_SYSTEM_PROMPT),
+                        tools_enabled=bool(turn_req.get("tools_enabled", True)),
+                        max_tokens=int(turn_req.get("max_tokens", 8192)),
+                        temperature=turn_req.get("temperature"),
+                        top_p=turn_req.get("top_p"),
+                        show_thinking=bool(turn_req.get("show_thinking", True)),
+                        max_tool_steps=int(turn_req.get("max_tool_steps", 8)),
                         images=images_in,
+                        extra_system_context=followup_hint if is_followup else "",
                     ):
                         now = time.perf_counter()
                         if first_chunk_t is None and text:
@@ -377,6 +444,21 @@ def create_web_server(
                     with state_lock:
                         assistant_entry["text"] = err_txt
                     out_q.put({"type": "error", "error": str(exc)})
+
+            def _worker() -> None:
+                orig_cb = active_harness.approval_cb
+                active_harness.approval_cb = _web_approval
+                try:
+                    current_req = req
+                    is_followup = False
+                    while True:
+                        _run_single_turn(current_req, is_followup=is_followup)
+                        with state_lock:
+                            if not queued_followups:
+                                break
+                            next_item = queued_followups.pop(0)
+                        current_req = next_item["req"]
+                        is_followup = True
                 finally:
                     active_harness.approval_cb = orig_cb
                     with state_lock:
