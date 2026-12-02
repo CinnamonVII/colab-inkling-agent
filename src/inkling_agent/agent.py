@@ -29,7 +29,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "web_search, fetch_url, memory_* (including memory_profile_*, memory_fact_set, memory_journal_*), "
     "world_status, discord_inspect, discord_send, jellyfin_query, ssh_*, read_skill/list_skills/sync_agent_stack, mcp_*, self_reflect, self_log_lesson.\n"
     "Rules:\n"
-    "1. Inspect before editing (`code_outline`/`read_file`/`grep_search`). Use tools directly instead of narrating what you will do.\n"
+    "1. Inspect before editing (`code_outline`/`read_file`/`grep_search`). Keep internal reasoning terse—call tools immediately instead of narrating plans or stopping mid-trace.\n"
     "2. After building UIs, charts, or Blender scenes, visually verify them with `web_preview`, `render_blender_preview`, or `view_image`.\n"
     "3. Keep continuity alive via `memory_profile_set`/`memory_fact_set`/`memory_journal_add`, check real bridges with `world_status`, and audit what works with `self_reflect`/`self_log_lesson`.\n"
     "4. Base every claim strictly on observed tool outputs.\n"
@@ -191,7 +191,7 @@ def stream_agent(
     temperature: float = 0.6,
     top_p: float = 1.0,
     show_thinking: bool = True,
-    max_tool_steps: int = 8,
+    max_tool_steps: int = 16,
     include_memory: bool = True,
     tool_executor: Callable[[str, Any], str] | None = None,
     extra_system_context: str = "",

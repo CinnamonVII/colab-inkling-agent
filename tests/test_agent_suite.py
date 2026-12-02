@@ -785,6 +785,20 @@ class TestCustomWebWorkbench(unittest.TestCase):
         self.assertIn("TAIL_ERROR_MARKER", clipped)
         self.assertIn("truncated", clipped)
 
+        # 1b. Per-line clipping prevents a single huge minified line from swallowing the rest of read_file/grep_search
+        with tempfile.TemporaryDirectory() as tmp:
+            big = Path(tmp) / "huge_line.php"
+            huge_line = "utm_medium=abc&" * 1200 + "TARGET_SINK_TOKEN" + "&utm_source=xyz" * 400
+            big.write_text(f"<?php\n{huge_line}\nfunction important_after_huge_line() {{}}\n", encoding="utf-8")
+            rf = execute_tool_call("read_file", json.dumps({"path": str(big), "start_line": 1, "end_line": 10}))
+            self.assertIn("line clipped:", rf)
+            self.assertIn("3: function important_after_huge_line()", rf)
+            self.assertLess(len(rf), 2000)
+
+            gs = execute_tool_call("grep_search", json.dumps({"pattern": "TARGET_SINK_TOKEN", "path": str(big)}))
+            self.assertIn("TARGET_SINK_TOKEN", gs)
+            self.assertLess(len(gs), 500)
+
         # 2. edit_file whitespace-relaxed fallback + automatic diagnostics
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "calc.py"

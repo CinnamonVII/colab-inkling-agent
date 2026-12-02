@@ -121,6 +121,28 @@ def set_session_todos(todos: list[dict[str, str]]) -> None:
     _HARNESS_STATE["todos"] = list(todos)
 
 
+MAX_LINE_CHARS = 500
+
+
+def _clip_line(line: str, max_chars: int = MAX_LINE_CHARS) -> str:
+    if len(line) <= max_chars:
+        return line
+    keep = max(80, max_chars - 60)
+    return f"{line[:keep]} ... [line clipped: {len(line)} chars total]"
+
+
+def _clip_match_line(line: str, match: re.Match[str], max_chars: int = 260) -> str:
+    clean = line.rstrip()
+    if len(clean) <= max_chars:
+        return clean
+    half = max_chars // 2
+    start = max(0, match.start() - half)
+    end = min(len(clean), start + max_chars)
+    prefix = "..." if start > 0 else ""
+    suffix = f"... [{len(clean)} chars]" if end < len(clean) else ""
+    return f"{prefix}{clean[start:end]}{suffix}"
+
+
 def _truncate(text: str, limit: int = MAX_TOOL_OUTPUT_CHARS) -> str:
     if len(text) <= limit:
         return text
@@ -175,9 +197,11 @@ def tool_run_bash(command: str, timeout: int = 60) -> str:
         )
         out = [f"exit_code={proc.returncode}"]
         if proc.stdout.strip():
-            out.append(f"[stdout]\n{proc.stdout.rstrip()}")
+            clipped_stdout = "\n".join(_clip_line(ln, 600) for ln in proc.stdout.rstrip().splitlines())
+            out.append(f"[stdout]\n{clipped_stdout}")
         if proc.stderr.strip():
-            out.append(f"[stderr]\n{proc.stderr.rstrip()}")
+            clipped_stderr = "\n".join(_clip_line(ln, 600) for ln in proc.stderr.rstrip().splitlines())
+            out.append(f"[stderr]\n{clipped_stderr}")
         return _truncate("\n".join(out))
     except subprocess.TimeoutExpired:
         return f"ERROR: Command timed out after {timeout}s."
@@ -200,7 +224,7 @@ def tool_read_file(path: str, start_line: int = 1, end_line: int = 200) -> str:
         e = min(len(lines), max(s, int(end_line)))
         if s > len(lines):
             return f"File: {p} has only {len(lines)} lines (requested start_line={s})."
-        numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
+        numbered = [f"{idx}: {_clip_line(lines[idx - 1])}" for idx in range(s, e + 1)]
         header = f"File: {p} (lines {s}-{e} of {len(lines)})"
         return _truncate(header + "\n" + "\n".join(numbered))
     except Exception as exc:
@@ -397,8 +421,9 @@ def tool_grep_search(
         except Exception:
             return
         for lineno, line in enumerate(text.splitlines(), 1):
-            if regex.search(line):
-                matches.append(f"{label}:{lineno}: {line.rstrip()}")
+            m = regex.search(line)
+            if m:
+                matches.append(f"{label}:{lineno}: {_clip_match_line(line, m)}")
                 if len(matches) >= limit:
                     return
 

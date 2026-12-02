@@ -379,7 +379,7 @@ def create_web_server(
                         temperature=turn_req.get("temperature"),
                         top_p=turn_req.get("top_p"),
                         show_thinking=bool(turn_req.get("show_thinking", True)),
-                        max_tool_steps=int(turn_req.get("max_tool_steps", 8)),
+                        max_tool_steps=int(turn_req.get("max_tool_steps", 16)),
                         images=images_in,
                         extra_system_context=followup_hint if is_followup else "",
                     ):

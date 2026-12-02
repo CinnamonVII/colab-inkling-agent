@@ -547,7 +547,7 @@ class CodingHarness:
         temperature: float | None = None,
         top_p: float | None = None,
         show_thinking: bool = True,
-        max_tool_steps: int = 8,
+        max_tool_steps: int = 16,
         images: list[str] | None = None,
         extra_system_context: str = "",
     ) -> Iterator[str]:

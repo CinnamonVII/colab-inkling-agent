@@ -278,6 +278,9 @@ def _iter_source_files(root: Path, exts: set[str], max_files: int = 600) -> list
     for cur, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
         for fname in sorted(files):
+            low = fname.lower()
+            if low.endswith((".min.js", ".bundle.js", ".min.css")):
+                continue
             p = Path(cur) / fname
             if p.suffix.lower() in exts:
                 found.append(p)
