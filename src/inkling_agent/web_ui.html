@@ -1122,7 +1122,7 @@
             cap.textContent = blk.label || "Visual Feedback";
             const img = document.createElement("img");
             img.className = "visual-img";
-            img.src = blk.url;
+            img.src = String(blk.url || "").replace(/^\//, "");
             img.alt = blk.label || "Visual Feedback";
             img.loading = "lazy";
             box.appendChild(cap);
@@ -1245,7 +1245,8 @@
 
     async function refreshStatus(forceFeedRebuild = false) {
       try {
-        const res = await fetch("/api/status");
+        const res = await fetch("api/status");
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const st = await res.json();
         document.getElementById("modelMeta").textContent = `${st.tier}, ${st.model} (${st.backend})`;
         lastBaseTokens = st.est_tokens;
@@ -1318,6 +1319,11 @@
         }
       } catch (e) {
         console.error(e);
+        const meta = document.getElementById("modelMeta");
+        if (meta && meta.textContent === "Connecting to server...") {
+          meta.textContent = `Server unreachable (${e.message || e})`;
+        }
+        setActivityStatus(`Connection error: ${e.message || e}`);
       }
     }
 
@@ -1339,7 +1345,7 @@
       }
       if (cmdVerb === "/clear" || cmdVerb === "/resume") {
         setActivityStatus(`Running ${cmdVerb}...`);
-        await fetch("/api/command", {
+        await fetch("api/command", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ command: cmdText }),
@@ -1349,7 +1355,7 @@
       }
       appendMsg("user", cmdText);
       const stack = appendMsg("harness", "Running command...");
-      const res = await fetch("/api/command", {
+      const res = await fetch("api/command", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ command: cmdText }),
@@ -1378,7 +1384,7 @@
 
     async function resolveApproval(id, decision) {
       document.getElementById("approvalMount").innerHTML = "";
-      await fetch("/api/approve", {
+      await fetch("api/approve", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id, decision }),
@@ -1421,7 +1427,7 @@
       setActivityStatus("Connecting to model...");
 
       try {
-        const res = await fetch("/api/chat", {
+        const res = await fetch("api/chat", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: activeController.signal,

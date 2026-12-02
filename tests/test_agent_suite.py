@@ -820,12 +820,26 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         self.assertNotIn("text-transform: uppercase", html)
 
     def test_public_tunnel_verifies_url_and_falls_back(self):
-        from inkling_agent.ui import _start_public_tunnel
+        from inkling_agent.ui import _extract_localhost_run_url, _start_public_tunnel, _verify_url_reachable
+
+        self.assertIsNone(_extract_localhost_run_url("To set up and manage custom domains go to https://admin.localhost.run/"))
+        self.assertIsNone(_extract_localhost_run_url("create a free tunnel at https://localhost.run/docs/faq"))
+        self.assertEqual(
+            _extract_localhost_run_url("2270c2be92b250.app.lhr.life tunneled with tls termination, https://2270c2be92b250.app.lhr.life"),
+            "https://2270c2be92b250.app.lhr.life",
+        )
+
+        html_resp = MagicMock(status_code=200, headers={"Content-Type": "text/html; charset=utf-8"})
+        json_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json; charset=utf-8"})
+        with patch("inkling_agent.ui.requests.get", side_effect=[html_resp, json_resp]):
+            self.assertTrue(_verify_url_reachable("https://ok.lhr.life", timeout_s=3.0))
 
         fake_cf = MagicMock()
         fake_cf.poll.return_value = None
         fake_lhr = MagicMock()
         fake_lhr.poll.return_value = None
+        fake_pinggy = MagicMock()
+        fake_pinggy.poll.return_value = None
 
         with patch("inkling_agent.ui._start_cloudflared_tunnel", return_value=(fake_cf, "https://dead.trycloudflare.com")), \
              patch("inkling_agent.ui._verify_url_reachable", return_value=False), \
@@ -835,6 +849,52 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         fake_cf.terminate.assert_called_once()
         self.assertEqual(url, "https://ok.lhr.life")
         self.assertIs(proc, fake_lhr)
+
+        # When both cloudflared and localhost.run fail, falls back to pinggy:443
+        fake_cf2 = MagicMock()
+        fake_cf2.poll.return_value = None
+        with patch("inkling_agent.ui._start_cloudflared_tunnel", return_value=(fake_cf2, "https://dead.trycloudflare.com")), \
+             patch("inkling_agent.ui._verify_url_reachable", return_value=False), \
+             patch("inkling_agent.ui._start_localhost_run_tunnel", return_value=(None, None)), \
+             patch("inkling_agent.ui._start_pinggy_tunnel", return_value=(fake_pinggy, "https://ok.free.pinggy.net")):
+            proc2, url2 = _start_public_tunnel(7860)
+
+        fake_cf2.terminate.assert_called_once()
+        self.assertEqual(url2, "https://ok.free.pinggy.net")
+        self.assertIs(proc2, fake_pinggy)
+
+    def test_launch_ui_colab_iframe_and_relative_api_paths(self):
+        from inkling_agent.ui import launch_ui, stop_ui
+
+        html = (REPO_ROOT / "src" / "inkling_agent" / "web_ui.html").read_text(encoding="utf-8")
+        self.assertIn('fetch("api/status")', html)
+        self.assertIn('fetch("api/command"', html)
+        self.assertIn('fetch("api/approve"', html)
+        self.assertIn('fetch("api/chat"', html)
+
+        fake_output = types.SimpleNamespace(
+            eval_js=MagicMock(return_value="https://mock-proxy.colab.googleusercontent.com/"),
+            serve_kernel_port_as_iframe=MagicMock(),
+        )
+        fake_colab = types.ModuleType("google.colab")
+        fake_colab.output = fake_output
+        fake_google = types.ModuleType("google")
+        fake_google.colab = fake_colab
+
+        cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+        agent = ToolAgent(cfg, "inkling-2", client=MagicMock())
+        harness = CodingHarness(agent=agent, mode="auto")
+        harness.auto_save_sessions = False
+
+        try:
+            with patch.dict(sys.modules, {"google": fake_google, "google.colab": fake_colab}), \
+                 patch("inkling_agent.ui._start_public_tunnel", return_value=(None, "https://mock.lhr.life")):
+                info = launch_ui(agent, harness=harness, share=True, port=0, block=False)
+            self.assertEqual(info["public_url"], "https://mock.lhr.life")
+            self.assertEqual(info["colab_proxy_url"], "https://mock-proxy.colab.googleusercontent.com/")
+            fake_output.serve_kernel_port_as_iframe.assert_called_once_with(info["port"], height=760)
+        finally:
+            stop_ui()
 
     def test_living_continuity_private_store_profile_facts_journal(self):
         from inkling_agent.memory import (
