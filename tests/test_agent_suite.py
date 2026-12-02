@@ -589,12 +589,20 @@ class TestCustomWebWorkbench(unittest.TestCase):
                 self.assertGreater(chunk_events[-1]["est_tokens"], 0)
                 self.assertEqual(chunk_events[-1]["context_len"], 32768)
                 self.assertIn("live_tok_per_s", chunk_events[-1])
+                self.assertIn("live_ttft_s", chunk_events[-1])
+                self.assertIn("completion_tokens", chunk_events[-1])
+                done_event = [e for e in events if e["type"] == "done"][-1]
+                self.assertIn("ttft_s", done_event["stats"])
+                self.assertIn("tok_per_s", done_event["stats"])
 
-                # Reload hydration: /api/status preserves user & assistant transcript for reload
+                # Reload hydration: /api/status preserves user & assistant transcript + stats for reload
                 st_after = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
                 self.assertFalse(st_after["is_busy"])
                 self.assertTrue(any(m["role"] == "user" and "Run 6*7" in m["text"] for m in st_after["messages"]))
-                self.assertTrue(any(m["role"] == "assistant" and "42 confirmed." in m["text"] for m in st_after["messages"]))
+                assistant_msgs = [m for m in st_after["messages"] if m["role"] == "assistant" and "42 confirmed." in m["text"]]
+                self.assertTrue(assistant_msgs)
+                self.assertIn("ttft_s", assistant_msgs[-1]["stats"])
+                self.assertIn("tok_per_s", assistant_msgs[-1]["stats"])
 
                 # /clear resets display transcript on server cleanly
                 clr_req = urllib.request.Request(
@@ -873,6 +881,8 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         self.assertIn('fetch("api/command"', html)
         self.assertIn('fetch("api/approve"', html)
         self.assertIn('fetch("api/chat"', html)
+        self.assertIn("formatTelemetryStats", html)
+        self.assertIn("msg-stats", html)
 
         fake_output = types.SimpleNamespace(
             eval_js=MagicMock(return_value="https://mock-proxy.colab.googleusercontent.com/"),

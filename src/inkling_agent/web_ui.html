@@ -292,6 +292,13 @@
       color: var(--ink-dim);
     }
 
+    .msg-stats {
+      font-size: var(--size-label);
+      color: var(--ink-dim);
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+
     .step-stack {
       display: flex;
       flex-direction: column;
@@ -1149,7 +1156,29 @@
       return blocks;
     }
 
-    function appendMsg(role, initialText) {
+    function formatTelemetryStats(stats, isLive = false) {
+      if (!stats) return "";
+      const parts = [];
+      const ttft = stats.live_ttft_s ?? stats.ttft_s;
+      const tps = stats.live_tok_per_s ?? stats.tok_per_s;
+      const toks = stats.live_completion_tokens ?? stats.completion_tokens;
+      const elapsed = stats.live_elapsed_s ?? stats.elapsed_s;
+      if (typeof ttft === "number") parts.push(`TTFT ${ttft.toFixed(2)}s`);
+      if (typeof tps === "number" && tps > 0) parts.push(`${tps.toFixed(1)} tok/s`);
+      if (typeof toks === "number" && toks > 0) parts.push(`${toks} tok`);
+      if (!isLive && typeof elapsed === "number" && elapsed > 0) parts.push(`${elapsed.toFixed(1)}s`);
+      return parts.join(" · ");
+    }
+
+    function setMsgStats(stack, stats, isLive = false) {
+      if (!stack || !stack.parentElement) return;
+      const el = stack.parentElement.querySelector(".msg-stats");
+      if (!el) return;
+      const txt = formatTelemetryStats(stats, isLive);
+      el.textContent = txt ? (isLive ? `streaming: ${txt}` : txt) : "";
+    }
+
+    function appendMsg(role, initialText, stats = null) {
       const feed = document.getElementById("feed");
       const wrap = document.createElement("div");
       wrap.className = "msg" + (role === "user" ? " user" : "");
@@ -1164,6 +1193,14 @@
       }
       wrap.appendChild(hdr);
       wrap.appendChild(stack);
+      if (role === "assistant") {
+        const statsEl = document.createElement("div");
+        statsEl.className = "msg-stats";
+        wrap.appendChild(statsEl);
+        if (stats) {
+          setMsgStats(stack, stats, false);
+        }
+      }
       feed.appendChild(wrap);
       feed.scrollTop = feed.scrollHeight;
       return stack;
@@ -1225,7 +1262,7 @@
         feed.innerHTML = "";
         let lastStack = null;
         for (const m of messages) {
-          lastStack = appendMsg(m.role || "assistant", m.text || "");
+          lastStack = appendMsg(m.role || "assistant", m.text || "", m.stats || null);
         }
         feedHydrated = true;
         feed.scrollTop = feed.scrollHeight;
@@ -1237,6 +1274,7 @@
       const lastMsg = messages[messages.length - 1];
       if (lastStack && lastMsg) {
         const blocks = renderStackedBlocks(lastStack, lastMsg.text || "");
+        if (lastMsg.stats) setMsgStats(lastStack, lastMsg.stats, false);
         feed.scrollTop = feed.scrollHeight;
         return { stack: lastStack, blocks };
       }
@@ -1257,10 +1295,12 @@
         document.getElementById("topWorkdir").textContent = `workdir: ${st.workdir}`;
         document.getElementById("topSha").textContent = `agent-stack: ${st.agent_stack_sha || "not synced"}`;
         const ls = st.last_stats || {};
-        if (st.is_busy && st.live_tok_per_s) {
-          document.getElementById("topTelemetry").textContent = `live: ${st.live_tok_per_s} tok/s`;
-        } else if (ls.tok_per_s) {
-          document.getElementById("topTelemetry").textContent = `last: ${ls.tok_per_s} tok/s, TTFT ${ls.ttft_s}s`;
+        if (st.is_busy) {
+          const liveTxt = formatTelemetryStats(st, true);
+          document.getElementById("topTelemetry").textContent = liveTxt ? `live: ${liveTxt}` : "live: waiting for first token...";
+        } else if (ls.tok_per_s || typeof ls.ttft_s === "number") {
+          const lastTxt = formatTelemetryStats(ls, false);
+          document.getElementById("topTelemetry").textContent = lastTxt ? `last: ${lastTxt}` : "speed: ready";
         } else {
           document.getElementById("topTelemetry").textContent = "speed: ready";
         }
@@ -1462,8 +1502,10 @@
                 if (typeof payload.est_tokens === "number") {
                   updateContextMeter(payload.est_tokens, payload.context_len || lastContextLen, lastEditsCount);
                 }
-                if (payload.live_tok_per_s) {
-                  document.getElementById("topTelemetry").textContent = `live: ${payload.live_tok_per_s} tok/s`;
+                const liveTxt = formatTelemetryStats(payload, true);
+                if (liveTxt) {
+                  document.getElementById("topTelemetry").textContent = `live: ${liveTxt}`;
+                  setMsgStats(stack, payload, true);
                 }
                 const feed = document.getElementById("feed");
                 feed.scrollTop = feed.scrollHeight;
@@ -1475,6 +1517,11 @@
                 renderStackedBlocks(stack, `ERROR: ${payload.error}`);
               } else if (payload.type === "done") {
                 setActivityStatus("Done");
+                if (payload.stats) {
+                  const doneTxt = formatTelemetryStats(payload.stats, false);
+                  if (doneTxt) document.getElementById("topTelemetry").textContent = `last: ${doneTxt}`;
+                  setMsgStats(stack, payload.stats, false);
+                }
               }
             }
           }

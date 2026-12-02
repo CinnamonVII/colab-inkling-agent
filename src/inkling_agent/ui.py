@@ -96,7 +96,7 @@ def create_web_server(
     pending_approvals: dict[str, tuple[threading.Event, list[str]]] = {}
     approval_lock = threading.Lock()
     state_lock = threading.Lock()
-    display_log: list[dict[str, str]] = [
+    display_log: list[dict[str, Any]] = [
         {"role": m.get("role", "assistant"), "text": m.get("content", "")}
         for m in active_harness.history
     ]
@@ -104,6 +104,9 @@ def create_web_server(
         "is_busy": False,
         "est_tokens": None,
         "live_tok_per_s": 0.0,
+        "live_ttft_s": None,
+        "live_completion_tokens": 0,
+        "live_elapsed_s": 0.0,
         "pending_approval": None,
     }
     html_bytes = _HTML_PATH.read_bytes()
@@ -116,6 +119,9 @@ def create_web_server(
             payload["messages"] = [dict(m) for m in display_log]
             payload["is_busy"] = bool(live_state["is_busy"])
             payload["live_tok_per_s"] = live_state["live_tok_per_s"]
+            payload["live_ttft_s"] = live_state["live_ttft_s"]
+            payload["live_completion_tokens"] = live_state["live_completion_tokens"]
+            payload["live_elapsed_s"] = live_state["live_elapsed_s"]
             payload["pending_approval"] = live_state["pending_approval"]
             if live_state["is_busy"] and live_state["est_tokens"] is not None:
                 payload["est_tokens"] = live_state["est_tokens"]
@@ -283,14 +289,20 @@ def create_web_server(
                 base_tokens = active_harness.estimated_context_tokens() + extra_user_toks
                 compacted_rechecked = False
                 t_stream = time.perf_counter()
+                first_chunk_t: float | None = None
+                if hasattr(active_harness.agent, "last_stats") and isinstance(active_harness.agent.last_stats, dict):
+                    active_harness.agent.last_stats.clear()
 
                 with state_lock:
                     display_log.append({"role": "user", "text": user_display})
-                    assistant_entry = {"role": "assistant", "text": ""}
+                    assistant_entry: dict[str, Any] = {"role": "assistant", "text": ""}
                     display_log.append(assistant_entry)
                     live_state["is_busy"] = True
                     live_state["est_tokens"] = base_tokens
                     live_state["live_tok_per_s"] = 0.0
+                    live_state["live_ttft_s"] = None
+                    live_state["live_completion_tokens"] = 0
+                    live_state["live_elapsed_s"] = 0.0
 
                 try:
                     for text in active_harness.stream_turn(
@@ -304,19 +316,39 @@ def create_web_server(
                         max_tool_steps=int(req.get("max_tool_steps", 8)),
                         images=images_in,
                     ):
+                        now = time.perf_counter()
+                        if first_chunk_t is None and text:
+                            first_chunk_t = now
                         if not compacted_rechecked and (
                             "[/Compacted Summary]" in text or text.startswith("[Auto-Compact:")
                         ):
                             base_tokens = active_harness.estimated_context_tokens() + extra_user_toks
                             compacted_rechecked = True
-                        gen_toks = len(text) // 4
-                        elapsed = max(0.05, time.perf_counter() - t_stream)
-                        est_now = base_tokens if (is_compact_cmd and compacted_rechecked) else (base_tokens + gen_toks)
-                        tps_now = round(gen_toks / elapsed, 1) if gen_toks > 0 else 0.0
+
+                        agent_stats = getattr(active_harness.agent, "last_stats", None) or {}
+                        fallback_toks = len(text) // 4
+                        toks_now = int(agent_stats.get("completion_tokens") or fallback_toks)
+                        est_now = base_tokens if (is_compact_cmd and compacted_rechecked) else (base_tokens + fallback_toks)
+                        if "ttft_s" in agent_stats:
+                            ttft_now = round(float(agent_stats["ttft_s"]), 2)
+                        elif first_chunk_t is not None:
+                            ttft_now = round(first_chunk_t - t_stream, 2)
+                        else:
+                            ttft_now = round(now - t_stream, 2)
+                        if "tok_per_s" in agent_stats:
+                            tps_now = float(agent_stats["tok_per_s"])
+                        else:
+                            gen_win = max(0.05, now - (first_chunk_t or t_stream))
+                            tps_now = round(fallback_toks / gen_win, 1) if fallback_toks > 0 else 0.0
+                        elapsed_now = round(float(agent_stats.get("elapsed_s") or (now - t_stream)), 2)
+
                         with state_lock:
                             assistant_entry["text"] = text
                             live_state["est_tokens"] = est_now
                             live_state["live_tok_per_s"] = tps_now
+                            live_state["live_ttft_s"] = ttft_now
+                            live_state["live_completion_tokens"] = toks_now
+                            live_state["live_elapsed_s"] = elapsed_now
                         out_q.put(
                             {
                                 "type": "chunk",
@@ -324,9 +356,22 @@ def create_web_server(
                                 "est_tokens": est_now,
                                 "context_len": ctx_len,
                                 "live_tok_per_s": tps_now,
+                                "live_ttft_s": ttft_now,
+                                "completion_tokens": toks_now,
+                                "elapsed_s": elapsed_now,
                             }
                         )
-                    out_q.put({"type": "done"})
+                    final_stats = dict(getattr(active_harness.agent, "last_stats", None) or {})
+                    if not final_stats:
+                        final_stats = {
+                            "elapsed_s": round(time.perf_counter() - t_stream, 3),
+                            "ttft_s": round((first_chunk_t - t_stream) if first_chunk_t else (time.perf_counter() - t_stream), 3),
+                            "completion_tokens": int(live_state["live_completion_tokens"]),
+                            "tok_per_s": float(live_state["live_tok_per_s"]),
+                        }
+                    with state_lock:
+                        assistant_entry["stats"] = final_stats
+                    out_q.put({"type": "done", "stats": final_stats})
                 except Exception as exc:
                     err_txt = f"ERROR: {exc}"
                     with state_lock:
@@ -337,6 +382,9 @@ def create_web_server(
                     with state_lock:
                         live_state["is_busy"] = False
                         live_state["est_tokens"] = None
+                        live_state["live_ttft_s"] = None
+                        live_state["live_completion_tokens"] = 0
+                        live_state["live_elapsed_s"] = 0.0
                         live_state["pending_approval"] = None
                     out_q.put(None)
 

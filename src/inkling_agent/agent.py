@@ -169,17 +169,20 @@ def stream_agent(
 
     t0 = time.perf_counter()
     first_token_t: float | None = None
+    model_gen_s = 0.0
     total_chars = 0
     prompt_tokens = 0
     completion_tokens = 0
 
-    def _finalize_stats() -> None:
+    def _update_stats(active_step_first_t: float | None = None) -> None:
         if stats_out is None:
             return
-        elapsed = max(1e-6, time.perf_counter() - t0)
+        now = time.perf_counter()
+        elapsed = max(1e-6, now - t0)
         ttft = (first_token_t - t0) if first_token_t is not None else elapsed
         gen_toks = completion_tokens or max(0, total_chars // 4)
-        gen_window = max(1e-6, time.perf_counter() - (first_token_t or t0))
+        active_s = max(0.0, now - active_step_first_t) if active_step_first_t is not None else 0.0
+        gen_window = max(1e-6, model_gen_s + active_s) if (model_gen_s > 0 or active_step_first_t is not None) else max(1e-6, now - (first_token_t or t0))
         stats_out.clear()
         stats_out.update(
             {
@@ -212,6 +215,7 @@ def stream_agent(
             answer_buf = ""
             tool_calls_by_idx: dict[int, dict[str, Any]] = {}
             finish_reason = None
+            step_first_token_t: float | None = None
 
             for chunk in stream:
                 usage = getattr(chunk, "usage", None)
@@ -233,8 +237,12 @@ def stream_agent(
                 content_piece = getattr(delta, "content", None) or ""
                 tc_deltas = getattr(delta, "tool_calls", None) or []
 
-                if (reasoning_piece or content_piece or tc_deltas) and first_token_t is None:
-                    first_token_t = time.perf_counter()
+                if reasoning_piece or content_piece or tc_deltas:
+                    now_tok = time.perf_counter()
+                    if first_token_t is None:
+                        first_token_t = now_tok
+                    if step_first_token_t is None:
+                        step_first_token_t = now_tok
 
                 if reasoning_piece:
                     thinking_buf += reasoning_piece
@@ -263,9 +271,14 @@ def stream_agent(
                             entry["function"]["arguments"] += fn.arguments
                             total_chars += len(fn.arguments)
 
+                _update_stats(step_first_token_t)
                 step_text = _render_step_text(thinking_buf, answer_buf, show_thinking)
                 if step_text:
                     yield transcript_prefix + step_text
+
+            if step_first_token_t is not None:
+                model_gen_s += max(1e-6, time.perf_counter() - step_first_token_t)
+                _update_stats(None)
 
             ordered_tool_calls = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
             if tools_enabled and not ordered_tool_calls and "<tool_call>" in answer_buf:
@@ -372,6 +385,7 @@ def stream_agent(
         )
         thinking_buf = ""
         answer_buf = ""
+        final_step_first_t: float | None = None
         for chunk in final_stream:
             usage = getattr(chunk, "usage", None)
             if usage is not None:
@@ -381,16 +395,23 @@ def stream_agent(
             delta = chunk.choices[0].delta
             r_piece = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None) or ""
             c_piece = getattr(delta, "content", None) or ""
-            if (r_piece or c_piece) and first_token_t is None:
-                first_token_t = time.perf_counter()
+            if r_piece or c_piece:
+                now_tok = time.perf_counter()
+                if first_token_t is None:
+                    first_token_t = now_tok
+                if final_step_first_t is None:
+                    final_step_first_t = now_tok
             thinking_buf += r_piece
             answer_buf += c_piece
             total_chars += len(r_piece) + len(c_piece)
+            _update_stats(final_step_first_t)
             step_text = _render_step_text(thinking_buf, answer_buf, show_thinking)
             if step_text:
                 yield transcript_prefix + step_text
+        if final_step_first_t is not None:
+            model_gen_s += max(1e-6, time.perf_counter() - final_step_first_t)
     finally:
-        _finalize_stats()
+        _update_stats(None)
 
 
 def ask_agent(client: Any, model_name: str, prompt: str, **kwargs) -> str:
