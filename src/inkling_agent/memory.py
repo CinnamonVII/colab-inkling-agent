@@ -9,6 +9,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import threading
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,35 @@ from typing import Any
 
 _TOPIC_RE = re.compile(r"[^A-Za-z0-9._-]+")
 MAX_MEMORY_CONTEXT_CHARS = 6500
+_COLAB_SECRET_CACHE: dict[str, str | None] = {}
+_COLAB_SECRET_LOCK = threading.Lock()
+
+
+def clear_secret_cache() -> None:
+    """Clear cached Google Colab Secrets (called on memory reconfiguration)."""
+    with _COLAB_SECRET_LOCK:
+        _COLAB_SECRET_CACHE.clear()
+
+
+def _read_colab_secret(key: str) -> str | None:
+    """Read a single secret from Google Colab Secrets with thread-safe caching."""
+    with _COLAB_SECRET_LOCK:
+        if key in _COLAB_SECRET_CACHE:
+            return _COLAB_SECRET_CACHE[key]
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    val: str | None = None
+    try:
+        from google.colab import userdata  # type: ignore
+
+        raw = userdata.get(key)
+        cleaned = (raw or "").strip()
+        val = cleaned or None
+    except Exception:
+        val = None
+    with _COLAB_SECRET_LOCK:
+        _COLAB_SECRET_CACHE[key] = val
+    return val
 
 
 def get_secret(keys: tuple[str, ...]) -> str | None:
@@ -24,18 +54,10 @@ def get_secret(keys: tuple[str, ...]) -> str | None:
         val = os.environ.get(k, "").strip()
         if val:
             return val
-    try:
-        from google.colab import userdata  # type: ignore
-
-        for k in keys:
-            try:
-                val = (userdata.get(k) or "").strip()
-                if val:
-                    return val
-            except Exception:
-                continue
-    except Exception:
-        pass
+    for k in keys:
+        val = _read_colab_secret(k)
+        if val:
+            return val
     return None
 
 
@@ -132,6 +154,7 @@ def configure_memory(
     memory_dir: str | Path | None = None,
 ) -> MemoryConfig:
     """Configure memory storage (dedicated private repo, custom Drive dir, or default repo `memory/`)."""
+    clear_secret_cache()
     MEMORY_CONFIG.branch = branch or "main"
     MEMORY_CONFIG.github_token = resolve_github_token(github_token)
     MEMORY_CONFIG.auto_sync = bool(auto_sync)
@@ -206,18 +229,10 @@ def resolve_github_token(explicit_token: str | None = None) -> str | None:
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
-    try:
-        from google.colab import userdata  # type: ignore
-
-        for secret_key in ("GITHUB_TOKEN", "GH_TOKEN"):
-            try:
-                val = (userdata.get(secret_key) or "").strip()
-                if val:
-                    return val
-            except Exception:
-                continue
-    except Exception:
-        pass
+    for secret_key in ("GITHUB_TOKEN", "GH_TOKEN"):
+        val = _read_colab_secret(secret_key)
+        if val:
+            return val
     return None
 
 

@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .memory import get_secret as _get_secret
 from .memory import resolve_github_token
 
 MAX_BG_LOG_CHARS = 8000
@@ -155,26 +156,7 @@ def tool_bg_stop(task_id: str) -> str:
 # --------------------------------------------------------------------------
 # OpenSSH remote client tools
 # --------------------------------------------------------------------------
-def _get_secret(keys: tuple[str, ...]) -> str | None:
-    for k in keys:
-        val = os.environ.get(k, "").strip()
-        if val:
-            return val
-    try:
-        from google.colab import userdata  # type: ignore
-
-        for k in keys:
-            try:
-                val = (userdata.get(k) or "").strip()
-                if val:
-                    return val
-            except Exception:
-                continue
-    except Exception:
-        pass
-    # Keep symmetry with memory.py secret resolution if user only uses custom tokens
-    _ = resolve_github_token
-    return None
+_ = resolve_github_token
 
 
 def _parse_ssh_config_hosts() -> list[str]:

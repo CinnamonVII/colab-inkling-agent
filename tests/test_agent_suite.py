@@ -863,7 +863,9 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         self.assertEqual(url2, "https://ok.free.pinggy.net")
         self.assertIs(proc2, fake_pinggy)
 
-    def test_launch_ui_colab_iframe_and_relative_api_paths(self):
+    def test_launch_ui_colab_links_secret_caching_and_relative_api_paths(self):
+        import requests
+        from inkling_agent.memory import clear_secret_cache
         from inkling_agent.ui import launch_ui, stop_ui
 
         html = (REPO_ROOT / "src" / "inkling_agent" / "web_ui.html").read_text(encoding="utf-8")
@@ -876,8 +878,17 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             eval_js=MagicMock(return_value="https://mock-proxy.colab.googleusercontent.com/"),
             serve_kernel_port_as_iframe=MagicMock(),
         )
+        userdata_calls: list[str] = []
+
+        class _FakeUserdata:
+            @staticmethod
+            def get(key: str):
+                userdata_calls.append(key)
+                return ""
+
         fake_colab = types.ModuleType("google.colab")
         fake_colab.output = fake_output
+        fake_colab.userdata = _FakeUserdata
         fake_google = types.ModuleType("google")
         fake_google.colab = fake_colab
 
@@ -886,15 +897,26 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         harness = CodingHarness(agent=agent, mode="auto")
         harness.auto_save_sessions = False
 
+        clear_secret_cache()
         try:
             with patch.dict(sys.modules, {"google": fake_google, "google.colab": fake_colab}), \
-                 patch("inkling_agent.ui._start_public_tunnel", return_value=(None, "https://mock.lhr.life")):
+                 patch("inkling_agent.ui._start_public_tunnel", return_value=(None, "https://mock.trycloudflare.com")):
                 info = launch_ui(agent, harness=harness, share=True, port=0, block=False)
-            self.assertEqual(info["public_url"], "https://mock.lhr.life")
-            self.assertEqual(info["colab_proxy_url"], "https://mock-proxy.colab.googleusercontent.com/")
-            fake_output.serve_kernel_port_as_iframe.assert_called_once_with(info["port"], height=760)
+                self.assertEqual(info["public_url"], "https://mock.trycloudflare.com")
+                self.assertEqual(info["colab_proxy_url"], "https://mock-proxy.colab.googleusercontent.com/")
+                fake_output.serve_kernel_port_as_iframe.assert_not_called()
+
+                calls_after_launch = len(userdata_calls)
+                self.assertGreater(calls_after_launch, 0)
+
+                # Subsequent HTTP /api/status requests in worker threads must hit cache with 0 userdata IPCs
+                for _ in range(3):
+                    r = requests.get(f"{info['local_url']}/api/status", timeout=2)
+                    self.assertEqual(r.status_code, 200)
+                self.assertEqual(len(userdata_calls), calls_after_launch)
         finally:
             stop_ui()
+            clear_secret_cache()
 
     def test_living_continuity_private_store_profile_facts_journal(self):
         from inkling_agent.memory import (

@@ -77,6 +77,12 @@ class _ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def create_web_server(
     agent: ToolAgent,
@@ -101,6 +107,8 @@ def create_web_server(
         "pending_approval": None,
     }
     html_bytes = _HTML_PATH.read_bytes()
+    # Warm world/secret cache on the caller thread so HTTP worker threads never block on Colab userdata IPC
+    get_world_readiness()
 
     def _current_status() -> dict[str, Any]:
         payload = build_status_payload(active_harness)
@@ -138,10 +146,13 @@ def create_web_server(
             self.close_connection = True
 
         def _send_bytes(self, status: int, content_type: str, body: bytes, head_only: bool = False) -> None:
-            self._send_headers_common(status, content_type, len(body))
-            if not head_only and body:
-                self.wfile.write(body)
-            self.wfile.flush()
+            try:
+                self._send_headers_common(status, content_type, len(body))
+                if not head_only and body:
+                    self.wfile.write(body)
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
 
         def _send_json(self, status: int, data: dict[str, Any], head_only: bool = False) -> None:
             self._send_bytes(
@@ -446,7 +457,7 @@ def _verify_url_reachable(base_url: str, timeout_s: float = 12.0, initial_delay_
     target = f"{base_url.rstrip('/')}/api/status"
     while time.perf_counter() < deadline:
         try:
-            resp = requests.get(target, timeout=4)
+            resp = requests.get(target, timeout=6)
             ctype = resp.headers.get("Content-Type", "").lower()
             if resp.status_code == 200 and "html" not in ctype:
                 return True
@@ -642,7 +653,7 @@ def _start_public_tunnel(port: int) -> tuple[subprocess.Popen | None, str | None
     """Start and verify a public HTTPS tunnel (cloudflared http2 -> localhost.run -> pinggy:443)."""
     tun_proc, url = _start_cloudflared_tunnel(port)
     if url:
-        if _verify_url_reachable(url, timeout_s=22.0, initial_delay_s=2.5):
+        if _verify_url_reachable(url, timeout_s=25.0, initial_delay_s=2.0):
             return tun_proc, url
         print(f"Cloudflare URL {url} failed health check; trying fallback tunnel...")
         if tun_proc is not None and tun_proc.poll() is None:
@@ -738,13 +749,6 @@ def launch_ui(
             if not links:
                 links.append(f'<a href="{local_url}" target="_blank" rel="noopener noreferrer">{local_url}</a>')
             display(HTML("<p><strong>Inkling Workbench Ready:</strong> " + " | ".join(links) + "</p>"))
-        except Exception:
-            pass
-        try:
-            from google.colab import output  # type: ignore
-
-            if hasattr(output, "serve_kernel_port_as_iframe"):
-                output.serve_kernel_port_as_iframe(listen_port, height=760)
         except Exception:
             pass
 
