@@ -21,6 +21,11 @@ from bs4 import BeautifulSoup
 from ddgs import DDGS
 
 from .agent_stack import tool_list_skills, tool_read_skill, tool_sync_agent_stack
+from .audit import (
+    tool_audit_fetch_npm_package,
+    tool_audit_fetch_wp_plugin,
+    tool_audit_scan_code,
+)
 from .code_intel import tool_code_diagnostics, tool_code_outline, tool_code_references
 from .feedback import (
     MAX_IMAGE_BYTES,
@@ -479,47 +484,81 @@ def tool_list_files(directory: str = ".") -> str:
 
 
 def tool_web_search(query: str, max_results: int = 5) -> str:
-    """Search the web via DuckDuckGo without an API key."""
-    try:
-        limit = min(max(int(max_results), 1), 10)
-        with DDGS() as ddgs:
-            results = list(ddgs.text(query, max_results=limit))
-        if not results:
-            return "No results found."
-        formatted = []
-        for idx, r in enumerate(results, 1):
-            formatted.append(
-                f"{idx}. {r.get('title', 'Untitled')}\n"
-                f"   URL: {r.get('href', '')}\n"
-                f"   Snippet: {r.get('body', '')}"
-            )
-        return _truncate("\n\n".join(formatted))
-    except Exception as exc:
-        return f"ERROR searching web: {exc}"
+    """Search the web via DuckDuckGo without an API key (with automatic retry)."""
+    limit = min(max(int(max_results), 1), 10)
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            with DDGS() as ddgs:
+                results = list(ddgs.text(query, max_results=limit))
+            if not results:
+                return "No results found."
+            formatted = []
+            for idx, r in enumerate(results, 1):
+                formatted.append(
+                    f"{idx}. {r.get('title', 'Untitled')}\n"
+                    f"   URL: {r.get('href', '')}\n"
+                    f"   Snippet: {r.get('body', '')}"
+                )
+            return _truncate("\n\n".join(formatted))
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.5)
+    return f"ERROR searching web: {last_exc}"
+
+
+def _normalize_fetch_url(url: str) -> str:
+    clean = (url or "").strip()
+    if clean and not clean.startswith(("http://", "https://")):
+        clean = "https://" + clean
+    # Convert GitHub blob pages to raw source URLs automatically for clean code reading
+    gh_match = re.match(r"^https://github\.com/([^/]+/[^/]+)/blob/(.+)$", clean)
+    if gh_match:
+        return f"https://raw.githubusercontent.com/{gh_match.group(1)}/{gh_match.group(2)}"
+    return clean
 
 
 def tool_fetch_url(url: str, max_chars: int = 6000) -> str:
-    """Fetch a webpage URL and extract clean readable text."""
-    try:
-        resp = requests.get(
-            url,
-            timeout=15,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; ColabAgent/1.0)"},
-        )
-        resp.raise_for_status()
-        content_type = resp.headers.get("content-type", "")
-        if "html" in content_type.lower():
-            soup = BeautifulSoup(resp.text, "html.parser")
-            for tag in soup(["script", "style", "noscript"]):
-                tag.decompose()
-            text = "\n".join(
-                line.strip() for line in soup.get_text("\n").splitlines() if line.strip()
-            )
-        else:
-            text = resp.text
-        return _truncate(text, limit=min(max(int(max_chars), 100), MAX_TOOL_OUTPUT_CHARS))
-    except Exception as exc:
-        return f"ERROR fetching URL: {exc}"
+    """Fetch a webpage, JSON API, or GitHub source URL and return clean readable text."""
+    target = _normalize_fetch_url(url)
+    if not target:
+        return "ERROR: `url` must not be empty."
+    headers = {
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) InklingAgent/1.0",
+        "Accept": "text/html,application/json,text/plain,*/*;q=0.8",
+    }
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        try:
+            resp = requests.get(target, timeout=20, headers=headers)
+            if resp.status_code in (429, 502, 503, 504) and attempt == 0:
+                time.sleep(0.8)
+                continue
+            resp.raise_for_status()
+            content_type = resp.headers.get("content-type", "").lower()
+            if "json" in content_type:
+                try:
+                    text = json.dumps(resp.json(), indent=2, ensure_ascii=False)
+                except Exception:
+                    text = resp.text
+            elif "html" in content_type:
+                soup = BeautifulSoup(resp.text, "html.parser")
+                title = soup.title.get_text(" ", strip=True) if soup.title else ""
+                for tag in soup(["script", "style", "noscript", "svg"]):
+                    tag.decompose()
+                body = "\n".join(
+                    line.strip() for line in soup.get_text("\n").splitlines() if line.strip()
+                )
+                text = f"Title: {title}\nURL: {resp.url}\n\n{body}" if title else body
+            else:
+                text = resp.text
+            return _truncate(text, limit=min(max(int(max_chars), 100), MAX_TOOL_OUTPUT_CHARS))
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.5)
+    return f"ERROR fetching URL '{target}': {last_exc}"
 
 
 TOOL_DISPATCH = {
@@ -572,6 +611,9 @@ TOOL_DISPATCH = {
     "ssh_scp": tool_ssh_scp,
     "self_reflect": tool_self_reflect,
     "self_log_lesson": tool_self_log_lesson,
+    "audit_fetch_wp_plugin": tool_audit_fetch_wp_plugin,
+    "audit_fetch_npm_package": tool_audit_fetch_npm_package,
+    "audit_scan_code": tool_audit_scan_code,
 }
 
 TOOL_SCHEMAS = [
@@ -1293,6 +1335,52 @@ TOOL_SCHEMAS = [
                     "sync": {"type": "boolean", "description": "Sync memory repo immediately."},
                 },
                 "required": ["area", "lesson"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_fetch_wp_plugin",
+            "description": "Download and safely extract a public WordPress.org plugin ZIP locally for white-box source-code security review.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string", "description": "WordPress.org plugin slug (e.g. 'contact-form-7')."},
+                    "dest_dir": {"type": "string", "description": "Optional extraction directory (defaults to /tmp/inkling_audits)."},
+                },
+                "required": ["slug"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_fetch_npm_package",
+            "description": "Download and safely extract a public npm package tarball locally for white-box source-code security review.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "package": {"type": "string", "description": "npm package name with optional @version (e.g. 'express' or '@scope/pkg@1.0.0')."},
+                    "dest_dir": {"type": "string", "description": "Optional extraction directory (defaults to /tmp/inkling_audits)."},
+                },
+                "required": ["package"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "audit_scan_code",
+            "description": "Run static white-box security scan on WordPress (PHP) and/or npm (JS/TS) source code to map entrypoints, missing auth/nonce guards, and candidate sinks (plus optional Semgrep).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Directory or file path to scan (default '.')."},
+                    "ecosystem": {"type": "string", "enum": ["auto", "wordpress", "npm", "both"]},
+                    "use_semgrep": {"type": "boolean", "description": "Also run Semgrep if installed (default True)."},
+                    "max_findings": {"type": "integer", "description": "Maximum candidate sinks to list (default 40)."},
+                },
             },
         },
     },

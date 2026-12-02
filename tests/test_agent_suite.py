@@ -845,6 +845,135 @@ class TestCustomWebWorkbench(unittest.TestCase):
         self.assertIn("omitted", msgs[1]["content"])
         self.assertGreater(len(msgs[-1]["content"]), 5000)
 
+    def test_whitebox_wp_and_npm_audit_tools_and_mode(self):
+        import io
+        import tarfile
+        import zipfile
+        from inkling_agent.audit import _safe_extract_zip
+        from inkling_agent.tools import _normalize_fetch_url
+
+        # GitHub blob URLs auto-normalize to raw.githubusercontent.com
+        self.assertEqual(
+            _normalize_fetch_url("https://github.com/org/repo/blob/main/index.js"),
+            "https://raw.githubusercontent.com/org/repo/main/index.js",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            # 1. WordPress plugin PHP static scan + PHP code_outline
+            wp_dir = tmp_path / "wp_sample"
+            wp_dir.mkdir()
+            plugin_php = wp_dir / "sample-plugin.php"
+            plugin_php.write_text(
+                "<?php\n"
+                "add_action('wp_ajax_nopriv_export_data', 'handle_export');\n"
+                "register_rest_route('demo/v1', '/items', ['methods' => 'GET', 'permission_callback' => '__return_true']);\n"
+                "class DemoHandler {\n"
+                "    public static function handle_export() {\n"
+                "        global $wpdb;\n"
+                "        $id = $_GET['id'];\n"
+                "        $wpdb->get_results(\"SELECT * FROM wp_posts WHERE ID = $id\");\n"
+                "        return maybe_unserialize($_POST['blob']);\n"
+                "    }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            wp_scan = execute_tool_call("audit_scan_code", json.dumps({"path": str(wp_dir), "ecosystem": "wordpress", "use_semgrep": False}))
+            self.assertIn("WP_UNAUTH_AJAX", wp_scan)
+            self.assertIn("WP_REST_PERMISSION", wp_scan)
+            self.assertIn("WP_SQL_UNPREPARED", wp_scan)
+            self.assertIn("PHP_DESERIALIZE", wp_scan)
+
+            php_outline = execute_tool_call("code_outline", json.dumps({"path": str(plugin_php)}))
+            self.assertIn("DemoHandler", php_outline)
+            self.assertIn("handle_export", php_outline)
+            self.assertIn("add_action", php_outline)
+
+            # 2. npm package JS static scan
+            npm_dir = tmp_path / "npm_sample"
+            npm_dir.mkdir()
+            (npm_dir / "package.json").write_text(
+                json.dumps({"name": "demo-pkg", "version": "1.0.0", "main": "index.js", "scripts": {"postinstall": "node setup.js"}}),
+                encoding="utf-8",
+            )
+            (npm_dir / "index.js").write_text(
+                "const { execSync } = require('child_process');\n"
+                "function mergeDeep(target, src) {\n"
+                "  for (const k in src) { target[k] = src[k]; }\n"
+                "}\n"
+                "function run(arg) { return execSync(`ls ${arg}`); }\n"
+                "function render(el, html) { el.innerHTML = html; }\n",
+                encoding="utf-8",
+            )
+            npm_scan = execute_tool_call("audit_scan_code", json.dumps({"path": str(npm_dir), "ecosystem": "npm", "use_semgrep": False}))
+            self.assertIn("NPM_LIFECYCLE_SCRIPT", npm_scan)
+            self.assertIn("JS_CMD_EXEC", npm_scan)
+            self.assertIn("JS_HTML_XSS", npm_scan)
+            self.assertIn("JS_DYNAMIC_PROP_ASSIGN", npm_scan)
+
+            # 3. Safe ZIP fetch + Zip-Slip rejection
+            bad_zip = io.BytesIO()
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../../evil.txt", "nope")
+            with self.assertRaises(ValueError):
+                _safe_extract_zip(bad_zip.getvalue(), tmp_path / "out_bad")
+
+            good_zip = io.BytesIO()
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("demo-plug/demo-plug.php", "<?php // ok\n")
+            meta_resp = MagicMock(status_code=200)
+            meta_resp.raise_for_status.return_value = None
+            meta_resp.json.return_value = {
+                "name": "Demo Plug",
+                "version": "2.1.0",
+                "active_installs": 10000,
+                "download_link": "https://downloads.wordpress.org/plugin/demo-plug.2.1.0.zip",
+            }
+            zip_resp = MagicMock(status_code=200, content=good_zip.getvalue())
+            zip_resp.raise_for_status.return_value = None
+            with patch("inkling_agent.audit.requests.get", side_effect=[meta_resp, zip_resp]):
+                wp_fetch = execute_tool_call("audit_fetch_wp_plugin", json.dumps({"slug": "demo-plug", "dest_dir": str(tmp_path / "wp_dl")}))
+            self.assertIn("OK: Extracted WordPress plugin", wp_fetch)
+            self.assertTrue((tmp_path / "wp_dl" / "demo-plug" / "demo-plug.php").exists())
+
+            # Safe npm tarball fetch
+            good_tgz = io.BytesIO()
+            with tarfile.open(fileobj=good_tgz, mode="w:gz") as tf:
+                payload = b'{"name":"demo-npm","version":"1.0.0"}'
+                info = tarfile.TarInfo("package/package.json")
+                info.size = len(payload)
+                tf.addfile(info, io.BytesIO(payload))
+            npm_meta = MagicMock(status_code=200)
+            npm_meta.raise_for_status.return_value = None
+            npm_meta.json.return_value = {
+                "name": "demo-npm",
+                "version": "1.0.0",
+                "dist": {"tarball": "https://registry.npmjs.org/demo-npm/-/demo-npm-1.0.0.tgz"},
+            }
+            npm_tb = MagicMock(status_code=200, content=good_tgz.getvalue())
+            npm_tb.raise_for_status.return_value = None
+            with patch("inkling_agent.audit.requests.get", side_effect=[npm_meta, npm_tb]):
+                npm_fetch = execute_tool_call("audit_fetch_npm_package", json.dumps({"package": "demo-npm", "dest_dir": str(tmp_path / "npm_dl")}))
+            self.assertIn("OK: Extracted npm package", npm_fetch)
+            self.assertTrue((tmp_path / "npm_dl" / "package" / "package.json").exists())
+
+            # 4. /mode audit & /audit injects guidance into turn_context (preserving static system prompt)
+            mock_client = MagicMock()
+            mock_client.chat.completions.create.return_value = iter([_make_chunk(content="Audit complete.")])
+            cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+            harness = CodingHarness(agent=agent, workdir=tmp_path, mode="auto")
+            harness.auto_save_sessions = False
+            _, audit_cmd_out = harness.handle_command(f"/audit {wp_dir}")
+            self.assertEqual(harness.mode, "audit")
+            self.assertIn("WP_UNAUTH_AJAX", audit_cmd_out)
+
+            _ = list(harness.stream_turn("Verify the findings"))
+            sent_msgs = mock_client.chat.completions.create.call_args.kwargs["messages"]
+            self.assertNotIn("WHITE-BOX OSS SECURITY AUDIT MODE", sent_msgs[0]["content"])
+            self.assertIn("WHITE-BOX OSS SECURITY AUDIT MODE", sent_msgs[-1]["content"])
+
 
 class TestAdvancedHarnessCapabilities(unittest.TestCase):
     def setUp(self):

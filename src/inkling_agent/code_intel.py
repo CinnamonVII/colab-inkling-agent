@@ -13,11 +13,15 @@ MAX_INTEL_CHARS = 8000
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".ipynb_checkpoints", ".agent_stack_cache", ".venv"}
 
 _GENERIC_DEF_RE = re.compile(
-    r"^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?"
-    r"(?:function\s+([A-Za-z_]\w*)|class\s+([A-Za-z_]\w*)|"
+    r"^\s*(?:export\s+(?:default\s+)?)?(?:(?:public|private|protected|final|abstract|static|async)\s+)*"
+    r"(?:function\s+&?([A-Za-z_]\w*)|(?:class|interface|trait)\s+([A-Za-z_]\w*)|"
     r"(?:const|let|var)\s+([A-Za-z_]\w*)\s*=\s*(?:async\s+)?(?:\([^)]*\)|[A-Za-z_]\w*)\s*=>|"
     r"(?:pub\s+)?(?:fn|struct|enum|trait|impl)\s+([A-Za-z_]\w*)|"
     r"func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*))"
+)
+
+_WP_HOOK_RE = re.compile(
+    r"\b(add_action|add_filter|add_shortcode|register_rest_route)\s*\(\s*['\"]([^'\"]+)['\"]"
 )
 
 
@@ -64,11 +68,16 @@ def _outline_python(path: Path, text: str) -> str:
 
 def _outline_generic(path: Path, text: str) -> str:
     lines: list[str] = [f"Outline for {path} ({len(text.splitlines())} lines):"]
+    is_php = path.suffix.lower() in {".php", ".inc"}
     for idx, raw in enumerate(text.splitlines(), 1):
         m = _GENERIC_DEF_RE.match(raw)
         if m:
             sym = next((g for g in m.groups() if g), "")
             lines.append(f"L{idx}: {raw.strip()[:120]} ({sym})")
+        elif is_php:
+            hm = _WP_HOOK_RE.search(raw)
+            if hm:
+                lines.append(f"L{idx}: [hook {hm.group(1)}] {raw.strip()[:120]}")
     return "\n".join(lines) if len(lines) > 1 else f"{path}: no symbol headers matched."
 
 
@@ -198,7 +207,28 @@ def tool_code_diagnostics(path: str = ".") -> str:
         except Exception as exc:
             findings.append(f"[tsc error] {exc}")
 
-    header = f"Checked {len(py_files)} Python file(s)" + (f" + {', '.join(linters_run)}" if linters_run else "")
+    php_files = [target] if target.is_file() and target.suffix.lower() == ".php" else []
+    if target.is_dir():
+        for cur, dirs, files in os.walk(target):
+            dirs[:] = sorted(d for d in dirs if d not in _SKIP_DIRS)
+            for fname in sorted(files):
+                if fname.lower().endswith(".php"):
+                    php_files.append(Path(cur) / fname)
+    if php_files and shutil.which("php"):
+        linters_run.append("php -l")
+        for fpath in php_files[:100]:
+            try:
+                proc = subprocess.run(["php", "-l", str(fpath)], capture_output=True, text=True, timeout=10)
+                if proc.returncode != 0:
+                    syntax_errors += 1
+                    findings.append(f"[php -l] {(proc.stderr or proc.stdout).strip()[:240]}")
+            except Exception as exc:
+                findings.append(f"[php -l error] {exc}")
+
+    checked_parts = [f"{len(py_files)} Python file(s)"]
+    if php_files:
+        checked_parts.append(f"{len(php_files)} PHP file(s)")
+    header = f"Checked {' + '.join(checked_parts)}" + (f" ({', '.join(linters_run)})" if linters_run else "")
     if not findings:
         return f"OK: {header} — 0 diagnostics reported."
     return _truncate(f"{header} — {syntax_errors} syntax error(s):\n" + "\n".join(findings))

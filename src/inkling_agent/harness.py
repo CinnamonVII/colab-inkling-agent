@@ -21,6 +21,12 @@ from .agent_stack import (
     sync_agent_stack,
     tool_list_skills,
 )
+from .audit import (
+    AUDIT_MODE_GUIDANCE,
+    tool_audit_fetch_npm_package,
+    tool_audit_fetch_wp_plugin,
+    tool_audit_scan_code,
+)
 from .code_intel import tool_code_diagnostics
 from .mcp_hub import tool_mcp_list_servers
 from .memory import (
@@ -45,11 +51,12 @@ from .tools import (
 from .world import tool_world_status
 
 MAX_PROJECT_DOC_CHARS = 3500
-VALID_MODES = ("auto", "ask", "plan")
+VALID_MODES = ("auto", "ask", "plan", "audit")
 
 HELP_TEXT = """Available harness commands:
-  /help                  Show this command reference
-  /mode [auto|ask|plan]  View or switch tool approval mode (`plan` = read-only)
+  /help                         Show this command reference
+  /mode [auto|ask|plan|audit]   View or switch mode (`plan`=read-only, `audit`=WP/npm white-box security audit)
+  /audit [wp:slug|npm:pkg|path] Switch to audit mode, optionally fetch WP plugin / npm package & run static scan
   /compact [focus]       Summarize older turns to free context window space
   /diff                  Show unified diffs from this session (+ git status if in repo)
   /undo                  Revert the most recent write_file / edit_file change
@@ -195,6 +202,8 @@ class CodingHarness:
         sections: list[str] = [f"[HARNESS MODE]\nMode: `{self.mode}`"]
         if self.mode == "plan":
             sections.append("Mode is `plan` (read-only). Mutating tools are disabled; produce a concrete plan.")
+        elif self.mode == "audit":
+            sections.append(AUDIT_MODE_GUIDANCE)
         todos = get_session_todos()
         if todos:
             markers = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
@@ -413,6 +422,34 @@ class CodingHarness:
                 return False, f"Invalid mode `{arg}`. Choose from: {', '.join(VALID_MODES)}"
             self.mode = arg
             return False, f"Switched mode to `{self.mode}`."
+        if cmd == "/audit":
+            self.mode = "audit"
+            if not arg:
+                return (
+                    False,
+                    "Switched mode to `audit` (white-box WordPress & npm security auditing).\n"
+                    "Usage:\n"
+                    "  /audit wp:<plugin-slug>    Fetch WordPress.org plugin & run static audit\n"
+                    "  /audit npm:<package>       Fetch npm package tarball & run static audit\n"
+                    "  /audit <local_path>        Run static audit on a local directory/file",
+                )
+            if arg.lower().startswith("wp:"):
+                slug = arg[3:].strip()
+                fetch_out = tool_audit_fetch_wp_plugin(slug)
+                if fetch_out.startswith("ERROR"):
+                    return False, fetch_out
+                path_m = re.search(r"- Local Path\s*:\s*(.+)", fetch_out)
+                scan_out = tool_audit_scan_code(path_m.group(1).strip(), ecosystem="wordpress") if path_m else ""
+                return False, f"{fetch_out}\n\n{scan_out}".strip()
+            if arg.lower().startswith("npm:"):
+                pkg = arg[4:].strip()
+                fetch_out = tool_audit_fetch_npm_package(pkg)
+                if fetch_out.startswith("ERROR"):
+                    return False, fetch_out
+                path_m = re.search(r"- Local Path\s*:\s*(.+)", fetch_out)
+                scan_out = tool_audit_scan_code(path_m.group(1).strip(), ecosystem="npm") if path_m else ""
+                return False, f"{fetch_out}\n\n{scan_out}".strip()
+            return False, tool_audit_scan_code(arg, ecosystem="auto")
         if cmd == "/compact":
             return False, self.compact_history(focus=arg)
         if cmd == "/diff":

@@ -106,7 +106,7 @@
 
     .mode-group {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       gap: 4px;
     }
 
@@ -572,6 +572,7 @@
           <button id="mode-auto" type="button" onclick="setMode('auto')">auto</button>
           <button id="mode-ask" type="button" onclick="setMode('ask')">ask</button>
           <button id="mode-plan" type="button" onclick="setMode('plan')">plan</button>
+          <button id="mode-audit" type="button" onclick="setMode('audit')">audit</button>
         </div>
       </div>
 
@@ -655,11 +656,11 @@
           <button id="stopBtn" type="button" onclick="stopStream()" disabled>Stop</button>
         </div>
         <div class="hints">
+          <button type="button" class="hint-btn" onclick="insertPrompt('Switch to audit mode, fetch WordPress plugin slug `...` with audit_fetch_wp_plugin, run audit_scan_code, verify source-to-sink findings, and draft a defensive remediation report.')">Audit WP plugin</button>
+          <button type="button" class="hint-btn" onclick="insertPrompt('Switch to audit mode, fetch npm package `...` with audit_fetch_npm_package, run audit_scan_code, verify source-to-sink findings, and draft a defensive remediation report.')">Audit npm pkg</button>
           <button type="button" class="hint-btn" onclick="insertPrompt('Use code_outline and code_diagnostics on this workspace, then fix any issues.')">AST &amp; diagnostics</button>
-          <button type="button" class="hint-btn" onclick="insertPrompt('Use mcp_list_tools on context7 and look up latest FastAPI WebSocket docs.')">context7 MCP</button>
           <button type="button" class="hint-btn" onclick="runCommand('/eval quick')">/eval quick</button>
           <button type="button" class="hint-btn" onclick="runCommand('/skills')">/skills</button>
-          <button type="button" class="hint-btn" onclick="runCommand('/memory')">/memory</button>
           <button type="button" class="hint-btn" onclick="runCommand('/help')">/help</button>
         </div>
       </footer>
@@ -1355,8 +1356,9 @@
           document.getElementById("topTelemetry").textContent = "speed: ready";
         }
 
-        ["auto", "ask", "plan"].forEach(m => {
+        ["auto", "ask", "plan", "audit"].forEach(m => {
           const btn = document.getElementById(`mode-${m}`);
+          if (!btn) return;
           btn.classList.toggle("active", st.mode === m);
           btn.setAttribute("aria-pressed", st.mode === m ? "true" : "false");
         });
