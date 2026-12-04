@@ -45,7 +45,7 @@ def _load_world_map() -> dict[str, Any]:
         if isinstance(profile.get(sec), dict) and profile[sec]:
             merged[sec] = profile[sec]
 
-    raw_env = get_secret(("WORLD_MAP_JSON", "INKLING_WORLD_MAP"))
+    raw_env = get_secret(("WORLD_MAP_JSON", "QWEN4_WORLD_MAP"))
     if raw_env:
         try:
             parsed = json.loads(raw_env)
@@ -172,7 +172,7 @@ def _discord_headers() -> tuple[dict[str, str] | None, str]:
         return None, "ERROR: Discord bridge not configured. Set `DISCORD_BOT_TOKEN` in Colab Secrets or environment."
     return {
         "Authorization": f"Bot {token}",
-        "User-Agent": "InklingAgentBridge/1.0",
+        "User-Agent": "Qwen4AgentBridge/1.0",
         "Content-Type": "application/json",
     }, ""
 

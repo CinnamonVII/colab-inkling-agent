@@ -75,7 +75,7 @@ class MemoryConfig:
 
     @staticmethod
     def _detect_default_repo_dir() -> Path:
-        env_dir = os.environ.get("INKLING_REPO_DIR")
+        env_dir = os.environ.get("QWEN4_REPO_DIR")
         if env_dir:
             return Path(env_dir).expanduser().resolve()
         here = Path(__file__).resolve()
@@ -112,8 +112,8 @@ MEMORY_CONFIG = MemoryConfig()
 
 def _default_private_memory_checkout() -> Path:
     if Path("/content").exists():
-        return Path("/content/inkling-memory")
-    return MEMORY_CONFIG.repo_dir.parent / "inkling-memory"
+        return Path("/content/qwen4-memory")
+    return MEMORY_CONFIG.repo_dir.parent / "qwen4-memory"
 
 
 def _bootstrap_private_memory_repo(repo_url: str, branch: str, token: str | None) -> tuple[bool, Path, str]:
@@ -193,7 +193,7 @@ def configure_memory(
         return MEMORY_CONFIG
 
     # Otherwise check env / Colab Secrets for private backing store
-    env_mem_dir = get_secret(("MEMORY_DIR", "INKLING_MEMORY_DIR")) or ""
+    env_mem_dir = get_secret(("MEMORY_DIR", "QWEN4_MEMORY_DIR")) or ""
     if env_mem_dir:
         custom_path = Path(env_mem_dir).expanduser().resolve()
         custom_path.mkdir(parents=True, exist_ok=True)
@@ -202,7 +202,7 @@ def configure_memory(
         MEMORY_CONFIG.memory_repo_url = ""
         return MEMORY_CONFIG
 
-    env_mem_repo = get_secret(("MEMORY_REPO_URL", "INKLING_MEMORY_REPO")) or ""
+    env_mem_repo = get_secret(("MEMORY_REPO_URL", "QWEN4_MEMORY_REPO")) or ""
     if env_mem_repo:
         ok, checkout_dir, _msg = _bootstrap_private_memory_repo(
             env_mem_repo,
@@ -274,14 +274,14 @@ def run_git_with_token(
                 fh.write(
                     "#!/bin/sh\n"
                     'case "$1" in\n'
-                    '  *Username*) printf "%s\\n" "$INKLING_GH_USER" ;;\n'
-                    '  *) printf "%s\\n" "$INKLING_GH_TOKEN" ;;\n'
+                    '  *Username*) printf "%s\\n" "$QWEN4_GH_USER" ;;\n'
+                    '  *) printf "%s\\n" "$QWEN4_GH_TOKEN" ;;\n'
                     "esac\n"
                 )
             os.chmod(askpass_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
             env["GIT_ASKPASS"] = str(askpass_path)
-            env["INKLING_GH_USER"] = "x-access-token"
-            env["INKLING_GH_TOKEN"] = token
+            env["QWEN4_GH_USER"] = "x-access-token"
+            env["QWEN4_GH_TOKEN"] = token
 
         cmd = ["git"]
         if repo_dir is not None:
@@ -309,8 +309,8 @@ def _run_git(args: list[str], token: str | None = None) -> subprocess.CompletedP
 
 def _ensure_git_identity() -> None:
     for key, fallback in (
-        ("user.name", "Inkling Colab Agent"),
-        ("user.email", "inkling-agent@users.noreply.github.com"),
+        ("user.name", "Qwen 4 Colab Agent"),
+        ("user.email", "qwen4-agent@users.noreply.github.com"),
     ):
         chk = _run_git(["config", "--get", key])
         if chk.returncode != 0 or not chk.stdout.strip():

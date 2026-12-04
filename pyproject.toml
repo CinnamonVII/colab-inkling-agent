@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "inkling-colab-agent"
+name = "qwen4-colab-agent"
 version = "0.1.0"
-description = "One-cell Google Colab Pro auto-tiered LLM + tool-calling agent (Inkling 2 Mini / Qwen 3.8-27B / gpt-oss-120b)"
+description = "One-cell Google Colab Pro auto-tiered Qwen 4-35B-A3B tool-calling agent (llama.cpp / vLLM / Ollama)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -19,9 +19,9 @@ dependencies = [
 ]
 
 [project.scripts]
-inkling = "inkling_agent.harness:main"
-inkling-bootstrap = "inkling_agent.bootstrap:main"
-inkling-eval = "inkling_agent.evals:main"
+qwen4 = "qwen4_agent.harness:main"
+qwen4-bootstrap = "qwen4_agent.bootstrap:main"
+qwen4-eval = "qwen4_agent.evals:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

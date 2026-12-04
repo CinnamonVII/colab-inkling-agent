@@ -2,7 +2,24 @@
 
 from __future__ import annotations
 
-DEFAULT_A100_40_MODEL = "orcarouter/Qwen3.8-27B-Uncensored-GGUF:Q8_0"
+# Unsloth dynamic v3.1 GGUFs are the best-measured Qwen4 builds: built-in MTP draft
+# head, swappable engram (PLE) table, mmproj for vision, and the lowest KLD at a
+# given size. Sizes below are GPU-resident weights with the engram kept on CPU.
+QWEN4_GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
+DEFAULT_L4_24_MODEL = f"{QWEN4_GGUF_REPO}:UD-IQ4_XS"  # ~20.5 GB on GPU
+DEFAULT_A100_40_MODEL = f"{QWEN4_GGUF_REPO}:UD-Q5_K_M"  # ~27.0 GB on GPU
+DEFAULT_A100_80_MODEL = f"{QWEN4_GGUF_REPO}:UD-Q8_K_XL"  # ~40.5 GB on GPU
+DEFAULT_A100_80_VLLM_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
+DEFAULT_A100_80_OLLAMA_MODEL = "qwen4"
+
+# Official Qwen4 thinking-mode sampling settings.
+_QWEN4_SAMPLING = {
+    "default_temp": 1.0,
+    "default_top_p": 0.95,
+    "default_top_k": 20,
+    "default_min_p": 0.0,
+    "default_presence_penalty": 0.0,
+}
 
 
 def resolve_tier_config(
@@ -10,8 +27,10 @@ def resolve_tier_config(
     gpu_name: str = "Unknown GPU",
     tier_override: str = "auto",
     a100_40_model: str = DEFAULT_A100_40_MODEL,
-    a100_80_backend: str = "vllm",
+    a100_80_backend: str = "llama",
     context_len_override: int = 0,
+    l4_24_model: str = DEFAULT_L4_24_MODEL,
+    a100_80_model: str = DEFAULT_A100_80_MODEL,
 ) -> dict:
     """Resolve model, backend, context length, and sampling defaults from VRAM or explicit override."""
     if tier_override != "auto":
@@ -32,50 +51,61 @@ def resolve_tier_config(
         cfg = {
             "tier": tier,
             "backend": "llama",
-            "model_ref": "nokeepai/Inkling-2-Mini-Unbound-GGUF:Q4_K_M",
+            "model_ref": l4_24_model,
             "context_len": int(context_len_override) or 32768,
             "port": 8000,
-            # Inkling 2 Mini agentic/tool sampling defaults (avoid top_p=0.95 truncation)
-            "default_temp": 0.6,
-            "default_top_p": 1.0,
+            "mtp_draft": 2,
+            "offload_engram": True,
+            # Smaller quants loop occasionally; min_p/presence guard that case.
+            "default_min_p": 0.01 if "IQ1" in l4_24_model or "IQ2_XXS" in l4_24_model else 0.0,
+            "default_presence_penalty": 1.5 if "IQ1" in l4_24_model or "IQ2_XXS" in l4_24_model else 0.0,
         }
     elif tier == "A100_40GB":
         cfg = {
             "tier": tier,
             "backend": "llama",
             "model_ref": a100_40_model,
-            "context_len": int(context_len_override) or 32768,
+            "context_len": int(context_len_override) or 65536,
             "port": 8000,
-            "default_temp": 0.2,
-            "default_top_p": 0.95,
+            "mtp_draft": 2,
+            "offload_engram": True,
         }
     elif tier == "A100_80GB":
         if a100_80_backend == "ollama":
             cfg = {
                 "tier": tier,
                 "backend": "ollama",
-                "model_ref": "brianmatzelle/gpt-oss-heretic:120b",
+                "model_ref": DEFAULT_A100_80_OLLAMA_MODEL,
                 "context_len": int(context_len_override) or 131072,
                 "port": 11434,
-                "default_temp": 0.6,
-                "default_top_p": 1.0,
             }
         elif a100_80_backend == "vllm":
             cfg = {
                 "tier": tier,
                 "backend": "vllm",
-                "model_ref": "huihui-ai/Huihui-gpt-oss-120b-mxfp4-abliterated",
-                "fallback_model_ref": "batsclamp/Huihui-gpt-oss-120b-mxfp4-abliterated",
+                "model_ref": DEFAULT_A100_80_VLLM_MODEL,
+                "fallback_model_ref": "Qwen/Qwen4-35B-A3B",
                 "context_len": int(context_len_override) or 131072,
                 "port": 8000,
-                "default_temp": 0.6,
-                "default_top_p": 1.0,
+                "mtp_draft": 3,
+            }
+        elif a100_80_backend == "llama":
+            cfg = {
+                "tier": tier,
+                "backend": "llama",
+                "model_ref": a100_80_model,
+                "context_len": int(context_len_override) or 131072,
+                "port": 8000,
+                "mtp_draft": 2,
+                "offload_engram": True,
             }
         else:
             raise ValueError(f"Unsupported A100_80 backend: {a100_80_backend}")
     else:
         raise ValueError(f"Unsupported tier: {tier}")
 
+    for key, value in _QWEN4_SAMPLING.items():
+        cfg.setdefault(key, value)
     cfg["gpu_name"] = gpu_name
     cfg["vram_gb"] = round(float(vram_gb), 2)
     cfg["api_base_url"] = f"http://127.0.0.1:{cfg['port']}/v1"
@@ -85,8 +115,10 @@ def resolve_tier_config(
 def detect_gpu_and_tier(
     tier_override: str = "auto",
     a100_40_model: str = DEFAULT_A100_40_MODEL,
-    a100_80_backend: str = "vllm",
+    a100_80_backend: str = "llama",
     context_len_override: int = 0,
+    l4_24_model: str = DEFAULT_L4_24_MODEL,
+    a100_80_model: str = DEFAULT_A100_80_MODEL,
 ) -> dict:
     """Inspect attached CUDA GPU via PyTorch and return the active tier configuration."""
     import torch
@@ -105,4 +137,6 @@ def detect_gpu_and_tier(
         a100_40_model=a100_40_model,
         a100_80_backend=a100_80_backend,
         context_len_override=context_len_override,
+        l4_24_model=l4_24_model,
+        a100_80_model=a100_80_model,
     )

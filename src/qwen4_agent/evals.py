@@ -46,8 +46,8 @@ def run_eval_suite(agent: ToolAgent, quick: bool = False) -> dict[str, Any]:
                 prompt=prompt,
                 tools_enabled=True,
                 max_tokens=1024,
-                temperature=float(agent.config.get("default_temp", 0.6)),
-                top_p=float(agent.config.get("default_top_p", 1.0)),
+                temperature=float(agent.config.get("default_temp", 1.0)),
+                top_p=float(agent.config.get("default_top_p", 0.95)),
                 show_thinking=False,
                 max_tool_steps=max_steps,
                 include_memory=False,
@@ -202,8 +202,8 @@ def main() -> None:
         "backend": "openai",
         "api_base_url": args.base_url,
         "context_len": 32768,
-        "default_temp": 0.6,
-        "default_top_p": 1.0,
+        "default_temp": 1.0,
+        "default_top_p": 0.95,
     }
     agent = ToolAgent(config=cfg, model_name=model_name)
     out = run_eval_suite(agent, quick=args.quick)

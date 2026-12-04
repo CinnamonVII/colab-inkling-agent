@@ -3,7 +3,7 @@
 # Does NOT send keys anywhere; prints the exact JSON + public key for the user to authorize locally.
 set -euo pipefail
 
-KEY_PATH="${HOME}/.ssh/inkling_colab_ed25519"
+KEY_PATH="${HOME}/.ssh/qwen4_colab_ed25519"
 HOST_ALIAS="${1:-deck}"
 SSH_USER="${USER:-$(whoami)}"
 SSH_PORT="${SSH_PORT:-22}"
@@ -13,7 +13,7 @@ chmod 700 "${HOME}/.ssh"
 
 if [[ ! -f "${KEY_PATH}" ]]; then
   echo "Generating dedicated Ed25519 keypair at ${KEY_PATH}..."
-  ssh-keygen -t ed25519 -N "" -C "inkling-colab-agent@${HOST_ALIAS}" -f "${KEY_PATH}" >/dev/null
+  ssh-keygen -t ed25519 -N "" -C "qwen4-colab-agent@${HOST_ALIAS}" -f "${KEY_PATH}" >/dev/null
 else
   echo "Reusing existing keypair at ${KEY_PATH}"
 fi

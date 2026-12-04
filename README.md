@@ -1,14 +1,16 @@
-# colab-inkling-agent
+# colab-qwen4-agent
 
-One-cell Google Colab Pro launcher that automatically detects your attached GPU, installs the matching inference runtime with OpenAI tool calling enabled, wires up local + web tools, and opens a fast custom **Coding Workbench Web UI** (plus an interactive `inkling` CLI).
+One-cell Google Colab Pro launcher that automatically detects your attached GPU, installs the matching inference runtime with OpenAI tool calling enabled, wires up local + web tools, and opens a fast custom **Coding Workbench Web UI** (plus an interactive `qwen4` CLI).
 
 ## GPU Tiers & Tool Support
 
-| GPU Tier | Model | Format | Runtime & Tool Flags | Defaults |
+| GPU Tier | Model | GPU-resident weights | Runtime & Tool Flags | Defaults |
 | :--- | :--- | :--- | :--- | :--- |
-| **NVIDIA L4 (24 GB)** | `nokeepai/Inkling-2-Mini-Unbound-GGUF` | `Q4_K_M` (~16.5 GB) | `llama.cpp` (`llama serve --jinja`) | `32K` ctx, `temp=0.6`, `top_p=1.0` |
-| **NVIDIA A100 (40 GB)** | `orcarouter/Qwen3.8-27B-Uncensored-GGUF` *(or `huihui-ai`)* | `Q8_0` (~29 GB) | `llama.cpp` (`llama serve --jinja`) | `32K` ctx, `temp=0.2`, `top_p=0.95` |
-| **NVIDIA A100 (80 GB)** | `huihui-ai/Huihui-gpt-oss-120b-mxfp4-abliterated` *(or Ollama)* | Native `MXFP4` (~65 GB) | `vLLM` (`--enable-auto-tool-choice --tool-call-parser openai --reasoning-parser openai_gptoss`) | `128K` ctx, `temp=0.6`, `top_p=1.0` |
+| **NVIDIA L4 (24 GB)** | `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` | ~20.5 GB (engram on CPU) | `llama.cpp` (`--jinja`, `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`, `--spec-type draft-mtp --spec-draft-n-max 2`) | `32K` ctx, `temp=1.0`, `top_p=0.95`, `top_k=20` |
+| **NVIDIA A100 (40 GB)** | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M` | ~27 GB (engram on CPU) | same llama.cpp flags + MTP depth 2 | `64K` ctx, `temp=1.0`, `top_p=0.95`, `top_k=20` |
+| **NVIDIA A100 (80 GB)** | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL` | ~40.5 GB (engram on CPU) | same llama.cpp flags + MTP depth 2; `vLLM` FP8 + `--tool-call-parser qwen4 --reasoning-parser qwen4` optional (H100+; A100 has no native FP8) | `128K` ctx, `temp=1.0`, `top_p=0.95`, `top_k=20` |
+
+All tiers use Unsloth dynamic v3.1 GGUFs: built-in MTP draft head (~1.2-1.4x faster decode at depth 2), swappable engram table, `mmproj` for vision, and the lowest measured KLD at each size. Uncensored/Heretic GGUF alternatives are selectable in the Colab launcher dropdowns.
 
 ## Built-in Tools
 
@@ -25,22 +27,22 @@ One-cell Google Colab Pro launcher that automatically detects your attached GPU,
 - `mcp_list_servers` / `mcp_list_tools` / `mcp_call` — live MCP client bridging remote HTTP and local stdio MCP servers from `agent-stack/data/mcp.json`
 - `ssh_hosts` / `ssh_exec` / `ssh_scp` — OpenSSH remote execution & file transfer (configure `SSH_PRIVATE_KEY` + optional `SSH_HOSTS_JSON` in Colab Secrets)
 
-## Coding Harness (`CodingHarness` + `inkling` CLI + `/eval`)
+## Coding Harness (`CodingHarness` + `qwen4` CLI + `/eval`)
 
-Designed specifically to keep prompt overhead lean inside Inkling 2 Mini's 32K context window while providing Claude Code / Codex / Antigravity workflows in both the custom **Web Workbench UI** (`ui.py` over SSE + `cloudflared`/Colab proxy) and **terminal CLI**:
+Designed specifically to keep prompt overhead lean inside Qwen 4's context window while providing Claude Code / Codex / Antigravity workflows in both the custom **Web Workbench UI** (`ui.py` over SSE + `cloudflared`/Colab proxy) and **terminal CLI**:
 
 - **Project Context:** Auto-loads `AGENTS.md` / `CLAUDE.md` from the active workspace.
 - **Approval Modes (`/mode auto | ask | plan`):** Full auto execution, per-tool confirmation, or read-only planning mode.
 - **Session Diffs & Rollback (`/diff`, `/undo`):** Unified diffs of every session edit and one-command undo.
 - **Session Persistence (`/sessions`, `/save`, `/resume`):** Auto-saves chats + todos to `memory/sessions/` and optionally pushes them to GitHub.
-- **Live Telemetry & Benchmarks (`/status`, `/eval`):** Live `tok/s` & TTFT tracking per turn plus repeatable `inkling-eval` tool-use benchmarks.
+- **Live Telemetry & Benchmarks (`/status`, `/eval`):** Live `tok/s` & TTFT tracking per turn plus repeatable `qwen4-eval` tool-use benchmarks.
 - **Auto-Compaction (`/compact`):** Automatically summarizes older turns at 75% of the model's context limit while keeping recent turns verbatim.
-- **Terminal CLI:** Run `inkling` (interactive REPL) or `inkling -p "Fix failing test"` in a Colab Terminal once the local server is up.
+- **Terminal CLI:** Run `qwen4` (interactive REPL) or `qwen4 -p "Fix failing test"` in a Colab Terminal once the local server is up.
 
 ## Auto-Syncing Skills & MCPs from `agent-stack`
 
 - At startup (and automatically via throttled remote `git ls-remote` checks every 5 minutes when enabled, or manually via `sync_agent_stack`), the agent pulls `CinnamonVII/agent-stack`, installs any new/updated skills from `data/skills.lock.tsv` and `skills/`, applies `data/fixups.tsv`, and reloads `data/mcp.json`.
-- Both `colab-inkling-agent` and `CinnamonVII/agent-stack` are public, so pulling skills & MCPs works with zero auth. Add a Colab Secret named **`GITHUB_TOKEN`** only if you also want to push `memory/` updates back to GitHub or use the `github` MCP.
+- Both `colab-qwen4-agent` and `CinnamonVII/agent-stack` are public, so pulling skills & MCPs works with zero auth. Add a Colab Secret named **`GITHUB_TOKEN`** only if you also want to push `memory/` updates back to GitHub or use the `github` MCP.
 - Compatible remote MCPs (like `context7` out of the box, or `github` when `GITHUB_TOKEN` / `GITHUB_MCP_PAT` is set) and local `npx`/`uvx` MCPs (when `node`/`uv` are present on the VM) become callable directly via `mcp_call`.
 
 ## Persistent Memory Across Colab Sessions
@@ -54,9 +56,9 @@ Designed specifically to keep prompt overhead lean inside Inkling 2 Mini's 32K c
 Open [`colab_launcher.ipynb`](colab_launcher.ipynb) (or paste this into any single Colab cell on an **L4** or **A100** runtime):
 
 ```python
-!git clone --depth 1 https://github.com/CinnamonVII/colab-inkling-agent.git /content/colab-inkling-agent
-%cd /content/colab-inkling-agent
+!git clone --depth 1 https://github.com/CinnamonVII/colab-inkling-agent.git /content/colab-qwen4-agent
+%cd /content/colab-qwen4-agent
 !pip install -q -r requirements.txt && pip install -q --no-deps -e .
-from inkling_agent import run_all
+from qwen4_agent import run_all
 agent = run_all()
 ```

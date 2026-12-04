@@ -1,4 +1,4 @@
-"""Streaming OpenAI tool-calling agent tailored for Inkling 2 Mini, Qwen 3.8, and gpt-oss."""
+"""Streaming OpenAI tool-calling agent tailored for Qwen 4 and gpt-oss."""
 
 from __future__ import annotations
 
@@ -37,6 +37,11 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 _RAW_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+# Qwen4's Jinja template renders tool calls as <function=name><parameter=arg>...</parameter>.
+_QWEN4_TOOL_CALL_RE = re.compile(
+    r"<tool_call>\s*<function=([^>\n]+)>\s*(.*?)\s*</function>\s*</tool_call>", re.DOTALL
+)
+_QWEN4_PARAM_RE = re.compile(r"<parameter=([^>\n]+)>\s*(.*?)\s*</parameter>", re.DOTALL)
 
 
 def extract_text(content: Any) -> str:
@@ -99,6 +104,31 @@ def extract_fallback_tool_calls(text: str, step_idx: int) -> list[dict[str, Any]
                 )
         except Exception:
             continue
+    return parsed
+
+
+def extract_qwen4_tool_calls(text: str, step_idx: int) -> list[dict[str, Any]]:
+    """Parse Qwen4's native `<tool_call><function=...><parameter=...>` payloads."""
+    parsed: list[dict[str, Any]] = []
+    for idx, match in enumerate(_QWEN4_TOOL_CALL_RE.finditer(text)):
+        name = match.group(1).strip()
+        if not name:
+            continue
+        args: dict[str, Any] = {}
+        for p_match in _QWEN4_PARAM_RE.finditer(match.group(2)):
+            key = p_match.group(1).strip()
+            raw = p_match.group(2).strip()
+            try:
+                args[key] = json.loads(raw)
+            except (ValueError, TypeError):
+                args[key] = raw
+        parsed.append(
+            {
+                "id": f"qwen4_call_{step_idx}_{idx}",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)},
+            }
+        )
     return parsed
 
 
@@ -188,8 +218,12 @@ def stream_agent(
     system_prompt: str = DEFAULT_SYSTEM_PROMPT,
     tools_enabled: bool = True,
     max_tokens: int = 8192,
-    temperature: float = 0.6,
-    top_p: float = 1.0,
+    temperature: float = 1.0,
+    top_p: float = 0.95,
+    top_k: int | None = None,
+    min_p: float | None = None,
+    presence_penalty: float | None = None,
+    reasoning_effort: str | None = None,
     show_thinking: bool = True,
     max_tool_steps: int = 16,
     include_memory: bool = True,
@@ -247,6 +281,16 @@ def stream_agent(
     last_failed_call: tuple[str, str] | None = None
     verification_nudges = 0
 
+    extra_sampling: dict[str, Any] = {}
+    if top_k is not None:
+        extra_sampling["top_k"] = int(top_k)
+    if min_p is not None:
+        extra_sampling["min_p"] = float(min_p)
+    if presence_penalty is not None:
+        extra_sampling["presence_penalty"] = float(presence_penalty)
+    if reasoning_effort:
+        extra_sampling["reasoning_effort"] = reasoning_effort
+
     t0 = time.perf_counter()
     first_token_t: float | None = None
     model_gen_s = 0.0
@@ -284,6 +328,7 @@ def stream_agent(
                 "temperature": float(temperature),
                 "top_p": float(top_p),
                 "stream": True,
+                **extra_sampling,
             }
             if active_tools:
                 req_kwargs["tools"] = active_tools
@@ -362,7 +407,9 @@ def stream_agent(
 
             ordered_tool_calls = [tool_calls_by_idx[i] for i in sorted(tool_calls_by_idx)]
             if tools_enabled and not ordered_tool_calls and "<tool_call>" in answer_buf:
-                ordered_tool_calls = extract_fallback_tool_calls(answer_buf, step)
+                ordered_tool_calls = extract_fallback_tool_calls(answer_buf, step) or extract_qwen4_tool_calls(
+                    answer_buf, step
+                )
 
             step_final = _render_step_text(thinking_buf, answer_buf, show_thinking)
             if step_final:
@@ -475,6 +522,7 @@ def stream_agent(
                 "temperature": float(temperature),
                 "top_p": float(top_p),
                 "stream": True,
+                **extra_sampling,
             },
         )
         thinking_buf = ""
@@ -575,6 +623,14 @@ class ToolAgent:
             merged["temperature"] = float(self.config["default_temp"])
         if merged.get("top_p") is None:
             merged["top_p"] = float(self.config["default_top_p"])
+        for config_key, kwarg in (
+            ("default_top_k", "top_k"),
+            ("default_min_p", "min_p"),
+            ("default_presence_penalty", "presence_penalty"),
+            ("default_reasoning_effort", "reasoning_effort"),
+        ):
+            if merged.get(kwarg) is None and self.config.get(config_key) is not None:
+                merged[kwarg] = self.config[config_key]
         if merged.get("stats_out") is None:
             merged["stats_out"] = self.last_stats
         if merged.get("stable_system_prompt") is None:

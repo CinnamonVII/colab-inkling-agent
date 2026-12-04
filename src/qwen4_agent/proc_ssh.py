@@ -44,7 +44,7 @@ class BackgroundProcessManager:
         self._lock = threading.Lock()
         self._tasks: dict[str, BackgroundTask] = {}
         self._counter = 0
-        self._log_dir = Path(tempfile.gettempdir()) / "inkling_bg_logs"
+        self._log_dir = Path(tempfile.gettempdir()) / "qwen4_bg_logs"
         self._log_dir.mkdir(parents=True, exist_ok=True)
         atexit.register(self.stop_all)
 
@@ -251,7 +251,7 @@ def _with_ephemeral_ssh_key():
             key_text = _get_secret(("SSH_PRIVATE_KEY", "SSH_KEY"))
             if key_text:
                 normalized = key_text.replace("\\n", "\n").rstrip() + "\n"
-                fd, raw = tempfile.mkstemp(prefix="inkling_ssh_", suffix=".key")
+                fd, raw = tempfile.mkstemp(prefix="qwen4_ssh_", suffix=".key")
                 self.key_file = Path(raw)
                 with os.fdopen(fd, "w", encoding="utf-8") as fh:
                     fh.write(normalized)
@@ -259,7 +259,7 @@ def _with_ephemeral_ssh_key():
 
             kh_text = _get_secret(("SSH_KNOWN_HOSTS",))
             if kh_text:
-                fd2, raw2 = tempfile.mkstemp(prefix="inkling_kh_", suffix=".txt")
+                fd2, raw2 = tempfile.mkstemp(prefix="qwen4_kh_", suffix=".txt")
                 self.known_hosts_file = Path(raw2)
                 with os.fdopen(fd2, "w", encoding="utf-8") as fh:
                     fh.write(kh_text.rstrip() + "\n")

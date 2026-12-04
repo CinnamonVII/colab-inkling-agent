@@ -7,7 +7,12 @@ from pathlib import Path
 
 from .agent import ToolAgent
 from .agent_stack import DEFAULT_AGENT_STACK_URL, configure_agent_stack, sync_agent_stack
-from .config import DEFAULT_A100_40_MODEL, detect_gpu_and_tier
+from .config import (
+    DEFAULT_A100_40_MODEL,
+    DEFAULT_A100_80_MODEL,
+    DEFAULT_L4_24_MODEL,
+    detect_gpu_and_tier,
+)
 from .harness import CodingHarness, run_cli
 from .memory import configure_memory, get_secret
 from .server import ensure_backend_installed, start_server
@@ -18,8 +23,10 @@ from .world import get_world_readiness
 def bootstrap_setup(
     tier_override: str = "auto",
     a100_40_model: str = DEFAULT_A100_40_MODEL,
-    a100_80_backend: str = "vllm",
+    a100_80_backend: str = "llama",
     context_len_override: int = 0,
+    l4_24_model: str = DEFAULT_L4_24_MODEL,
+    a100_80_model: str = DEFAULT_A100_80_MODEL,
     run_smoke_test: bool = True,
     repo_dir: str | Path | None = None,
     branch: str = "main",
@@ -35,8 +42,8 @@ def bootstrap_setup(
     sync_interval_s: int = 300,
 ) -> ToolAgent:
     """Configure memory + agent-stack sync, detect GPU, launch OpenAI server, and return ToolAgent."""
-    resolved_mem_repo = (memory_repo_url or "").strip() or get_secret(("MEMORY_REPO_URL", "INKLING_MEMORY_REPO"))
-    resolved_mem_dir = memory_dir or get_secret(("MEMORY_DIR", "INKLING_MEMORY_DIR"))
+    resolved_mem_repo = (memory_repo_url or "").strip() or get_secret(("MEMORY_REPO_URL", "QWEN4_MEMORY_REPO"))
+    resolved_mem_dir = memory_dir or get_secret(("MEMORY_DIR", "QWEN4_MEMORY_DIR"))
     mem_cfg = configure_memory(
         repo_dir=repo_dir,
         branch=branch,
@@ -75,6 +82,8 @@ def bootstrap_setup(
         a100_40_model=a100_40_model,
         a100_80_backend=a100_80_backend,
         context_len_override=context_len_override,
+        l4_24_model=l4_24_model,
+        a100_80_model=a100_80_model,
     )
     print(f"Detected GPU : {config['gpu_name']} ({config['vram_gb']:.1f} GB VRAM)")
     print(f"Selected Tier: {config['tier']} | Backend: {config['backend']}")
@@ -101,8 +110,10 @@ def bootstrap_setup(
 def run_all(
     tier_override: str = "auto",
     a100_40_model: str = DEFAULT_A100_40_MODEL,
-    a100_80_backend: str = "vllm",
+    a100_80_backend: str = "llama",
     context_len_override: int = 0,
+    l4_24_model: str = DEFAULT_L4_24_MODEL,
+    a100_80_model: str = DEFAULT_A100_80_MODEL,
     run_smoke_test: bool = True,
     launch_web_ui: bool = True,
     launch_cli: bool = False,
@@ -126,6 +137,8 @@ def run_all(
         a100_40_model=a100_40_model,
         a100_80_backend=a100_80_backend,
         context_len_override=context_len_override,
+        l4_24_model=l4_24_model,
+        a100_80_model=a100_80_model,
         run_smoke_test=run_smoke_test,
         repo_dir=repo_dir,
         branch=branch,
@@ -150,8 +163,10 @@ def run_all(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Bootstrap auto-tiered Colab LLM + tool agent.")
     parser.add_argument("--tier", default="auto", choices=["auto", "L4_24GB", "A100_40GB", "A100_80GB"])
+    parser.add_argument("--l4-model", default=DEFAULT_L4_24_MODEL)
     parser.add_argument("--a100-40-model", default=DEFAULT_A100_40_MODEL)
-    parser.add_argument("--a100-80-backend", default="vllm", choices=["vllm", "ollama"])
+    parser.add_argument("--a100-80-model", default=DEFAULT_A100_80_MODEL)
+    parser.add_argument("--a100-80-backend", default="llama", choices=["llama", "vllm", "ollama"])
     parser.add_argument("--context-len", type=int, default=0)
     parser.add_argument("--no-smoke-test", action="store_true")
     parser.add_argument("--no-ui", action="store_true")
@@ -160,7 +175,9 @@ def main() -> None:
 
     run_all(
         tier_override=args.tier,
+        l4_24_model=args.l4_model,
         a100_40_model=args.a100_40_model,
+        a100_80_model=args.a100_80_model,
         a100_80_backend=args.a100_80_backend,
         context_len_override=args.context_len,
         run_smoke_test=not args.no_smoke_test,

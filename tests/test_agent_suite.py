@@ -29,21 +29,26 @@ for mod_name in ("openai", "ddgs", "bs4"):
             stub.BeautifulSoup = MagicMock()
         sys.modules[mod_name] = stub
 
-from inkling_agent.agent import ToolAgent, extract_fallback_tool_calls, stream_agent  # noqa: E402
-from inkling_agent.agent_stack import (  # noqa: E402
+from qwen4_agent.agent import (  # noqa: E402
+    ToolAgent,
+    extract_fallback_tool_calls,
+    extract_qwen4_tool_calls,
+    stream_agent,
+)
+from qwen4_agent.agent_stack import (  # noqa: E402
     AGENT_STACK_CONFIG,
     configure_agent_stack,
     load_skills_index_context,
     maybe_sync_agent_stack,
     sync_agent_stack,
 )
-from inkling_agent.config import resolve_tier_config  # noqa: E402
-from inkling_agent.harness import CodingHarness, load_project_instructions  # noqa: E402
-from inkling_agent.mcp_hub import MCP_HUB  # noqa: E402
-from inkling_agent.memory import MEMORY_CONFIG, configure_memory, load_memory_context  # noqa: E402
-from inkling_agent.server import build_server_command  # noqa: E402
-from inkling_agent.tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call, set_harness_hooks  # noqa: E402
-from inkling_agent.ui import create_web_server  # noqa: E402
+from qwen4_agent.config import resolve_tier_config  # noqa: E402
+from qwen4_agent.harness import CodingHarness, load_project_instructions  # noqa: E402
+from qwen4_agent.mcp_hub import MCP_HUB  # noqa: E402
+from qwen4_agent.memory import MEMORY_CONFIG, configure_memory, load_memory_context  # noqa: E402
+from qwen4_agent.server import build_server_command  # noqa: E402
+from qwen4_agent.tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call, set_harness_hooks  # noqa: E402
+from qwen4_agent.ui import create_web_server  # noqa: E402
 
 
 def _make_chunk(content=None, reasoning=None, tool_calls=None):
@@ -69,13 +74,14 @@ def _make_chunk(content=None, reasoning=None, tool_calls=None):
 
 
 class TestTierAndServerConfig(unittest.TestCase):
-    def test_l4_tier_selects_inkling_and_jinja(self):
+    def test_l4_tier_selects_qwen4_and_jinja(self):
         cfg = resolve_tier_config(vram_gb=23.9, gpu_name="NVIDIA L4")
         self.assertEqual(cfg["tier"], "L4_24GB")
         self.assertEqual(cfg["backend"], "llama")
-        self.assertEqual(cfg["model_ref"], "nokeepai/Inkling-2-Mini-Unbound-GGUF:Q4_K_M")
-        self.assertEqual(cfg["default_temp"], 0.6)
-        self.assertEqual(cfg["default_top_p"], 1.0)
+        self.assertEqual(cfg["model_ref"], "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS")
+        self.assertEqual(cfg["default_temp"], 1.0)
+        self.assertEqual(cfg["default_top_p"], 0.95)
+        self.assertEqual(cfg["default_top_k"], 20)
 
         cmd, health_url, env = build_server_command(cfg)
         self.assertIn("--jinja", cmd)
@@ -89,6 +95,8 @@ class TestTierAndServerConfig(unittest.TestCase):
         self.assertIn("-ctk", cmd)
         self.assertIn("q8_0", cmd)
         self.assertIn("-ctv", cmd)
+        self.assertIn("per_layer_token_embd=CPU", cmd)
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "2")
         self.assertEqual(health_url, "http://127.0.0.1:8000/health")
         self.assertIsNone(env)
 
@@ -96,16 +104,23 @@ class TestTierAndServerConfig(unittest.TestCase):
         cfg = resolve_tier_config(vram_gb=42.4, gpu_name="NVIDIA A100-SXM4-40GB")
         self.assertEqual(cfg["tier"], "A100_40GB")
         self.assertEqual(cfg["backend"], "llama")
-        self.assertIn("Qwen3.8-27B", cfg["model_ref"])
+        self.assertIn("unsloth/Qwen4-35B-A3B-GGUF", cfg["model_ref"])
+        self.assertEqual(cfg["context_len"], 65536)
 
-    def test_a100_80_vllm_enables_tool_parsers(self):
+    def test_a100_80_default_llama_and_vllm_parsers(self):
         cfg = resolve_tier_config(vram_gb=85.0, gpu_name="NVIDIA A100-SXM4-80GB")
         self.assertEqual(cfg["tier"], "A100_80GB")
+        self.assertEqual(cfg["backend"], "llama")
+        self.assertIn("UD-Q8_K_XL", cfg["model_ref"])
+
+        cfg = resolve_tier_config(
+            vram_gb=85.0, gpu_name="NVIDIA A100-SXM4-80GB", a100_80_backend="vllm"
+        )
         self.assertEqual(cfg["backend"], "vllm")
         cmd, _, _ = build_server_command(cfg)
         self.assertIn("--enable-auto-tool-choice", cmd)
-        self.assertIn("openai", cmd)
-        self.assertIn("openai_gptoss", cmd)
+        self.assertIn("qwen4", cmd)
+        self.assertIn("--speculative-config", cmd)
 
 
 class TestToolsAndExecution(unittest.TestCase):
@@ -149,7 +164,7 @@ class TestAgentStreamingLoop(unittest.TestCase):
         mock_client = MagicMock()
         mock_client.chat.completions.create.side_effect = [iter(round1), iter(round2)]
 
-        yields = list(stream_agent(mock_client, "inkling-2", "Compute 6*7", temperature=0.6, top_p=1.0))
+        yields = list(stream_agent(mock_client, "qwen4-35b", "Compute 6*7", temperature=0.6, top_p=1.0))
         self.assertTrue(len(yields) >= 4)
 
         # Every streamed emission must monotonically extend the previous string
@@ -169,6 +184,18 @@ class TestAgentStreamingLoop(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["function"]["name"], "run_bash")
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"command": "echo hi"})
+
+    def test_qwen4_xml_tool_call_parser(self):
+        calls = extract_qwen4_tool_calls(
+            '<tool_call>\n<function=run_bash>\n<parameter=command>\necho hi\n</parameter>\n'
+            '<parameter=timeout>\n5\n</parameter>\n</function>\n</tool_call>',
+            step_idx=1,
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "run_bash")
+        self.assertEqual(
+            json.loads(calls[0]["function"]["arguments"]), {"command": "echo hi", "timeout": 5}
+        )
 
 
 class TestLauncherNotebook(unittest.TestCase):
@@ -239,7 +266,7 @@ class TestGitHubMemory(unittest.TestCase):
 
             mock_client = MagicMock()
             mock_client.chat.completions.create.return_value = iter([_make_chunk(content="Noted!")])
-            _ = list(stream_agent(mock_client, "inkling-2", "Hi", tools_enabled=False))
+            _ = list(stream_agent(mock_client, "qwen4-35b", "Hi", tools_enabled=False))
             sent_messages = mock_client.chat.completions.create.call_args.kwargs["messages"]
             self.assertEqual(sent_messages[0]["role"], "system")
             self.assertIn("User prefers pytest over unittest.", sent_messages[0]["content"])
@@ -365,7 +392,7 @@ class TestAgentStackSyncAndMcp(unittest.TestCase):
                 content=[types.SimpleNamespace(text="Resolved /vercel/next.js")],
                 structuredContent=None,
             )
-            with patch("inkling_agent.mcp_hub._run_coro", return_value=fake_mcp_res):
+            with patch("qwen4_agent.mcp_hub._run_coro", return_value=fake_mcp_res):
                 out = execute_tool_call(
                     "mcp_call",
                     json.dumps({"server": "context7", "tool": "resolve-library-id", "arguments": {"libraryName": "nextjs"}}),
@@ -420,7 +447,7 @@ class TestCodingHarnessAndSurgicalTools(unittest.TestCase):
 
             mock_client = MagicMock()
             cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 400, "default_temp": 0.6, "default_top_p": 1.0}
-            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+            agent = ToolAgent(config=cfg, model_name="qwen4-35b", client=mock_client)
 
             decisions = []
             harness = CodingHarness(
@@ -505,7 +532,7 @@ class TestCodingHarnessAndSurgicalTools(unittest.TestCase):
         mock_client = MagicMock()
         mock_client.chat.completions.create.side_effect = [iter(round1), iter(round2), iter(round3)]
 
-        yields = list(stream_agent(mock_client, "inkling-2", "Read /nope", include_memory=False))
+        yields = list(stream_agent(mock_client, "qwen4-35b", "Read /nope", include_memory=False))
         self.assertIn("Loop Guard", yields[-1])
 
 
@@ -528,7 +555,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
                 "default_temp": 0.6,
                 "default_top_p": 1.0,
             }
-            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+            agent = ToolAgent(config=cfg, model_name="qwen4-35b", client=mock_client)
             harness = CodingHarness(agent=agent, workdir=tmp, mode="auto")
             harness.auto_save_sessions = False
             srv = create_web_server(agent=agent, harness=harness, host="127.0.0.1", port=0, quiet=True)
@@ -551,7 +578,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
                     self.assertEqual(fresp.status, 204)
 
                 html = urllib.request.urlopen(f"{base}/").read().decode("utf-8")
-                self.assertIn("Inkling", html)
+                self.assertIn("Qwen 4", html)
 
                 st = json.loads(urllib.request.urlopen(f"{base}/api/status").read().decode("utf-8"))
                 self.assertEqual(st["tier"], "L4_24GB")
@@ -629,7 +656,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
     def test_followup_queue_runs_next_turn_without_erasing(self):
         import requests
 
-        html = (REPO_ROOT / "src" / "inkling_agent" / "web_ui.html").read_text(encoding="utf-8")
+        html = (REPO_ROOT / "src" / "qwen4_agent" / "web_ui.html").read_text(encoding="utf-8")
         self.assertIn("queueFollowup", html)
         self.assertIn("renderQueueStrip", html)
         self.assertIn("cancelQueuedFollowup", html)
@@ -654,7 +681,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
                 "default_temp": 0.6,
                 "default_top_p": 1.0,
             }
-            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+            agent = ToolAgent(config=cfg, model_name="qwen4-35b", client=mock_client)
             harness = CodingHarness(agent=agent, workdir=tmp, mode="ask")
             harness.auto_save_sessions = False
             srv = create_web_server(agent=agent, harness=harness, host="127.0.0.1", port=0, quiet=True)
@@ -711,7 +738,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
 
     def test_kv_cache_prefix_stable_and_tool_pruning(self):
         import os
-        from inkling_agent.tools import get_active_tool_schemas, set_session_todos
+        from qwen4_agent.tools import get_active_tool_schemas, set_session_todos
 
         prev_servers = MCP_HUB.servers
         try:
@@ -719,10 +746,10 @@ class TestCustomWebWorkbench(unittest.TestCase):
             with patch.dict(os.environ, {}, clear=False):
                 for k in ("SSH_HOSTS_JSON", "SSH_HOSTS", "DISCORD_BOT_TOKEN", "DISCORD_TOKEN", "JELLYFIN_URL", "JELLYFIN_API_KEY", "JELLYFIN_TOKEN"):
                     os.environ.pop(k, None)
-                with patch("inkling_agent.world.get_secret", return_value=None), \
-                     patch("inkling_agent.world._has_playwright", return_value=False), \
-                     patch("inkling_agent.world._detect_browser_binary", return_value=None), \
-                     patch("inkling_agent.world.shutil.which", return_value=None):
+                with patch("qwen4_agent.world.get_secret", return_value=None), \
+                     patch("qwen4_agent.world._has_playwright", return_value=False), \
+                     patch("qwen4_agent.world._detect_browser_binary", return_value=None), \
+                     patch("qwen4_agent.world.shutil.which", return_value=None):
                     pruned = get_active_tool_schemas()
                     pruned_names = {s["function"]["name"] for s in pruned}
                     self.assertLess(len(pruned_names), len(TOOL_SCHEMAS))
@@ -739,7 +766,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
                         "JELLYFIN_API_KEY": "jfkey",
                     },
                     clear=False,
-                ), patch("inkling_agent.world._has_playwright", return_value=True):
+                ), patch("qwen4_agent.world._has_playwright", return_value=True):
                     expanded_names = {s["function"]["name"] for s in get_active_tool_schemas()}
                     for active in ("ssh_exec", "discord_send", "jellyfin_query", "render_blender_preview", "web_preview"):
                         self.assertIn(active, expanded_names)
@@ -752,7 +779,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
                     iter([_make_chunk(content="Turn 2 reply.")]),
                 ]
                 cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
-                agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+                agent = ToolAgent(config=cfg, model_name="qwen4-35b", client=mock_client)
                 harness = CodingHarness(agent=agent, workdir=tmp, mode="auto")
                 harness.auto_save_sessions = False
 
@@ -775,8 +802,8 @@ class TestCustomWebWorkbench(unittest.TestCase):
             MCP_HUB.servers = prev_servers
 
     def test_intelligence_upgrades_edit_truncation_masking_and_verify_gate(self):
-        from inkling_agent.agent import _mask_stale_tool_results
-        from inkling_agent.tools import _truncate
+        from qwen4_agent.agent import _mask_stale_tool_results
+        from qwen4_agent.tools import _truncate
 
         # 1. Head+tail truncation preserves both start and trailing failure summary
         long_out = "HEAD_MARKER\n" + ("x" * 9000) + "\nTAIL_ERROR_MARKER"
@@ -842,7 +869,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
                 iter(round4),
             ]
             cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
-            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+            agent = ToolAgent(config=cfg, model_name="qwen4-35b", client=mock_client)
             harness = CodingHarness(agent=agent, workdir=tmp, mode="auto")
             harness.auto_save_sessions = False
             out = list(harness.stream_turn("Write broken.py"))[-1]
@@ -863,8 +890,8 @@ class TestCustomWebWorkbench(unittest.TestCase):
         import io
         import tarfile
         import zipfile
-        from inkling_agent.audit import _safe_extract_zip
-        from inkling_agent.tools import _normalize_fetch_url
+        from qwen4_agent.audit import _safe_extract_zip
+        from qwen4_agent.tools import _normalize_fetch_url
 
         # GitHub blob URLs auto-normalize to raw.githubusercontent.com
         self.assertEqual(
@@ -954,7 +981,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
             }
             zip_resp = MagicMock(status_code=200, content=good_zip.getvalue())
             zip_resp.raise_for_status.return_value = None
-            with patch("inkling_agent.audit.requests.get", side_effect=[meta_resp, zip_resp]):
+            with patch("qwen4_agent.audit.requests.get", side_effect=[meta_resp, zip_resp]):
                 wp_fetch = execute_tool_call("audit_fetch_wp_plugin", json.dumps({"slug": "demo-plug", "dest_dir": str(tmp_path / "wp_dl")}))
             self.assertIn("OK: Extracted WordPress plugin", wp_fetch)
             self.assertTrue((tmp_path / "wp_dl" / "demo-plug" / "demo-plug.php").exists())
@@ -975,7 +1002,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
             }
             npm_tb = MagicMock(status_code=200, content=good_tgz.getvalue())
             npm_tb.raise_for_status.return_value = None
-            with patch("inkling_agent.audit.requests.get", side_effect=[npm_meta, npm_tb]):
+            with patch("qwen4_agent.audit.requests.get", side_effect=[npm_meta, npm_tb]):
                 npm_fetch = execute_tool_call("audit_fetch_npm_package", json.dumps({"package": "demo-npm", "dest_dir": str(tmp_path / "npm_dl")}))
             self.assertIn("OK: Extracted npm package", npm_fetch)
             self.assertTrue((tmp_path / "npm_dl" / "package" / "package.json").exists())
@@ -984,7 +1011,7 @@ class TestCustomWebWorkbench(unittest.TestCase):
             mock_client = MagicMock()
             mock_client.chat.completions.create.return_value = iter([_make_chunk(content="Audit complete.")])
             cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
-            agent = ToolAgent(config=cfg, model_name="inkling-2", client=mock_client)
+            agent = ToolAgent(config=cfg, model_name="qwen4-35b", client=mock_client)
             harness = CodingHarness(agent=agent, workdir=tmp_path, mode="auto")
             harness.auto_save_sessions = False
             _, audit_cmd_out = harness.handle_command(f"/audit {wp_dir}")
@@ -1060,13 +1087,13 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             self.assertIn("SteamOS", search_res)
 
             cfg = {"tier": "L4", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
-            h1 = CodingHarness(agent=ToolAgent(cfg, "inkling-2", client=MagicMock()), workdir=tmp_path)
+            h1 = CodingHarness(agent=ToolAgent(cfg, "qwen4-35b", client=MagicMock()), workdir=tmp_path)
             h1.history = [{"role": "user", "content": "remember deploy"}, {"role": "assistant", "content": "saved"}]
             execute_tool_call("todo_write", json.dumps({"todos": [{"title": "Ship v2", "status": "in_progress"}]}))
             _, saved_msg = h1.handle_command("/save demo_sess")
             self.assertIn("Saved session `demo_sess`", saved_msg)
 
-            h2 = CodingHarness(agent=ToolAgent(cfg, "inkling-2", client=MagicMock()), workdir=tmp_path)
+            h2 = CodingHarness(agent=ToolAgent(cfg, "qwen4-35b", client=MagicMock()), workdir=tmp_path)
             _, res_msg = h2.handle_command("/resume demo_sess")
             self.assertIn("Resumed `demo_sess`", res_msg)
             self.assertEqual(len(h2.history), 2)
@@ -1092,7 +1119,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             yields = list(
                 stream_agent(
                     mock_client,
-                    "inkling-2",
+                    "qwen4-35b",
                     "Inspect this image",
                     images=[str(img_path)],
                     include_memory=False,
@@ -1113,7 +1140,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             self.assertTrue(has_img_url)
 
             # Eval quick suite verification
-            from inkling_agent.evals import run_eval_suite
+            from qwen4_agent.evals import run_eval_suite
 
             eval_r1 = [_make_chunk(tool_calls=[{"index": 0, "id": "e1", "name": "run_python", "arguments": '{"code": "sum(n for n in range(2,200) if all(n%d for d in range(2,n)))"}'}])]
             eval_r2 = [_make_chunk(content="The sum is 4227.")]
@@ -1121,7 +1148,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             eval_client.chat.completions.create.side_effect = [iter(eval_r1), iter(eval_r2)]
             eval_agent = ToolAgent(
                 {"tier": "L4", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0},
-                "inkling-2",
+                "qwen4-35b",
                 client=eval_client,
             )
             score = run_eval_suite(eval_agent, quick=True)
@@ -1152,7 +1179,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
                 captured["key_path"] = key_path
                 return types.SimpleNamespace(returncode=0, stdout="steamdeck\n", stderr="")
 
-            with patch("inkling_agent.proc_ssh.subprocess.run", side_effect=_fake_run):
+            with patch("qwen4_agent.proc_ssh.subprocess.run", side_effect=_fake_run):
                 res = execute_tool_call("ssh_exec", json.dumps({"host": "deck", "command": "hostname"}))
 
             self.assertIn("steamdeck", res)
@@ -1168,7 +1195,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         mock_client = MagicMock()
         mock_client.chat.completions.create.return_value = iter([chunk1])
 
-        out = list(stream_agent(mock_client, "inkling-2", "Solve hard task", max_tokens=2048, include_memory=False))[-1]
+        out = list(stream_agent(mock_client, "qwen4-35b", "Solve hard task", max_tokens=2048, include_memory=False))[-1]
         self.assertIn("Truncated at max_tokens=2048", out)
 
         # Verify CodingHarness strips [Thinking]...[/Thinking] from stored history
@@ -1178,14 +1205,14 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         ]
         mock_client.chat.completions.create.return_value = iter(turn1)
         cfg = {"tier": "L4", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
-        h = CodingHarness(agent=ToolAgent(cfg, "inkling-2", client=mock_client))
+        h = CodingHarness(agent=ToolAgent(cfg, "qwen4-35b", client=mock_client))
         h.auto_save_sessions = False
         _ = list(h.stream_turn("Hi", tools_enabled=False))
         self.assertEqual(h.history[-1]["content"], "Clean final answer.")
         self.assertNotIn("[Thinking]", h.history[-1]["content"])
 
     def test_web_ui_stacked_layout_and_sidebar_invariants(self):
-        html = (REPO_ROOT / "src" / "inkling_agent" / "web_ui.html").read_text(encoding="utf-8")
+        html = (REPO_ROOT / "src" / "qwen4_agent" / "web_ui.html").read_text(encoding="utf-8")
         self.assertIn("parseAgentBlocks", html)
         self.assertIn("renderStackedBlocks", html)
         self.assertIn("deriveActivityReport", html)
@@ -1207,7 +1234,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         self.assertNotIn("text-transform: uppercase", html)
 
     def test_public_tunnel_verifies_url_and_falls_back(self):
-        from inkling_agent.ui import _extract_localhost_run_url, _start_public_tunnel, _verify_url_reachable
+        from qwen4_agent.ui import _extract_localhost_run_url, _start_public_tunnel, _verify_url_reachable
 
         self.assertIsNone(_extract_localhost_run_url("To set up and manage custom domains go to https://admin.localhost.run/"))
         self.assertIsNone(_extract_localhost_run_url("create a free tunnel at https://localhost.run/docs/faq"))
@@ -1218,7 +1245,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
 
         html_resp = MagicMock(status_code=200, headers={"Content-Type": "text/html; charset=utf-8"})
         json_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json; charset=utf-8"})
-        with patch("inkling_agent.ui.requests.get", side_effect=[html_resp, json_resp]):
+        with patch("qwen4_agent.ui.requests.get", side_effect=[html_resp, json_resp]):
             self.assertTrue(_verify_url_reachable("https://ok.lhr.life", timeout_s=3.0))
 
         fake_cf = MagicMock()
@@ -1228,9 +1255,9 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         fake_pinggy = MagicMock()
         fake_pinggy.poll.return_value = None
 
-        with patch("inkling_agent.ui._start_cloudflared_tunnel", return_value=(fake_cf, "https://dead.trycloudflare.com")), \
-             patch("inkling_agent.ui._verify_url_reachable", return_value=False), \
-             patch("inkling_agent.ui._start_localhost_run_tunnel", return_value=(fake_lhr, "https://ok.lhr.life")):
+        with patch("qwen4_agent.ui._start_cloudflared_tunnel", return_value=(fake_cf, "https://dead.trycloudflare.com")), \
+             patch("qwen4_agent.ui._verify_url_reachable", return_value=False), \
+             patch("qwen4_agent.ui._start_localhost_run_tunnel", return_value=(fake_lhr, "https://ok.lhr.life")):
             proc, url = _start_public_tunnel(7860)
 
         fake_cf.terminate.assert_called_once()
@@ -1240,10 +1267,10 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         # When both cloudflared and localhost.run fail, falls back to pinggy:443
         fake_cf2 = MagicMock()
         fake_cf2.poll.return_value = None
-        with patch("inkling_agent.ui._start_cloudflared_tunnel", return_value=(fake_cf2, "https://dead.trycloudflare.com")), \
-             patch("inkling_agent.ui._verify_url_reachable", return_value=False), \
-             patch("inkling_agent.ui._start_localhost_run_tunnel", return_value=(None, None)), \
-             patch("inkling_agent.ui._start_pinggy_tunnel", return_value=(fake_pinggy, "https://ok.free.pinggy.net")):
+        with patch("qwen4_agent.ui._start_cloudflared_tunnel", return_value=(fake_cf2, "https://dead.trycloudflare.com")), \
+             patch("qwen4_agent.ui._verify_url_reachable", return_value=False), \
+             patch("qwen4_agent.ui._start_localhost_run_tunnel", return_value=(None, None)), \
+             patch("qwen4_agent.ui._start_pinggy_tunnel", return_value=(fake_pinggy, "https://ok.free.pinggy.net")):
             proc2, url2 = _start_public_tunnel(7860)
 
         fake_cf2.terminate.assert_called_once()
@@ -1252,10 +1279,10 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
 
     def test_launch_ui_colab_links_secret_caching_and_relative_api_paths(self):
         import requests
-        from inkling_agent.memory import clear_secret_cache
-        from inkling_agent.ui import launch_ui, stop_ui
+        from qwen4_agent.memory import clear_secret_cache
+        from qwen4_agent.ui import launch_ui, stop_ui
 
-        html = (REPO_ROOT / "src" / "inkling_agent" / "web_ui.html").read_text(encoding="utf-8")
+        html = (REPO_ROOT / "src" / "qwen4_agent" / "web_ui.html").read_text(encoding="utf-8")
         self.assertIn('fetch("api/status")', html)
         self.assertIn('fetch("api/command"', html)
         self.assertIn('fetch("api/approve"', html)
@@ -1282,14 +1309,14 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         fake_google.colab = fake_colab
 
         cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
-        agent = ToolAgent(cfg, "inkling-2", client=MagicMock())
+        agent = ToolAgent(cfg, "qwen4-35b", client=MagicMock())
         harness = CodingHarness(agent=agent, mode="auto")
         harness.auto_save_sessions = False
 
         clear_secret_cache()
         try:
             with patch.dict(sys.modules, {"google": fake_google, "google.colab": fake_colab}), \
-                 patch("inkling_agent.ui._start_public_tunnel", return_value=(None, "https://mock.trycloudflare.com")):
+                 patch("qwen4_agent.ui._start_public_tunnel", return_value=(None, "https://mock.trycloudflare.com")):
                 info = launch_ui(agent, harness=harness, share=True, port=0, block=False)
                 self.assertEqual(info["public_url"], "https://mock.trycloudflare.com")
                 self.assertEqual(info["colab_proxy_url"], "https://mock-proxy.colab.googleusercontent.com/")
@@ -1308,7 +1335,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             clear_secret_cache()
 
     def test_living_continuity_private_store_profile_facts_journal(self):
-        from inkling_agent.memory import (
+        from qwen4_agent.memory import (
             MEMORY_CONFIG,
             configure_memory,
             load_memory_context,
@@ -1345,7 +1372,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
                     "OK:",
                     memory_journal_add(
                         summary="Wired private memory and world reach bridges.",
-                        projects=["colab-inkling-agent", "Spade-Bot"],
+                        projects=["colab-qwen4-agent", "Spade-Bot"],
                         decisions=["Use private memory store"],
                         open_threads=["Connect Cloudflare SSH to deck"],
                         sync=False,
@@ -1372,8 +1399,8 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
 
     def test_world_reach_ssh_proxy_discord_jellyfin(self):
         import os
-        from inkling_agent.proc_ssh import tool_ssh_hosts, tool_ssh_read_file
-        from inkling_agent.world import tool_discord_inspect, tool_discord_send, tool_jellyfin_query, tool_world_status
+        from qwen4_agent.proc_ssh import tool_ssh_hosts, tool_ssh_read_file
+        from qwen4_agent.world import tool_discord_inspect, tool_discord_send, tool_jellyfin_query, tool_world_status
 
         hosts_json = json.dumps(
             {
@@ -1404,7 +1431,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             self.assertIn("Jellyfin Bridge: READY", ws)
 
             fake_proc = MagicMock(returncode=0, stdout="1: print('hi')\n", stderr="")
-            with patch("inkling_agent.proc_ssh.subprocess.run", return_value=fake_proc) as mrun:
+            with patch("qwen4_agent.proc_ssh.subprocess.run", return_value=fake_proc) as mrun:
                 rf = tool_ssh_read_file("deck", "~/Spade-Bot/bot.py", 1, 10)
                 self.assertIn("print('hi')", rf)
                 cmd_used = mrun.call_args[0][0]
@@ -1413,31 +1440,31 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             mock_resp = MagicMock()
             mock_resp.raise_for_status.return_value = None
             mock_resp.json.return_value = {"username": "SpadeBot", "discriminator": "0", "id": "42"}
-            with patch("inkling_agent.world.requests.get", return_value=mock_resp):
+            with patch("qwen4_agent.world.requests.get", return_value=mock_resp):
                 self.assertIn("SpadeBot", tool_discord_inspect("me"))
 
             mock_post = MagicMock()
             mock_post.raise_for_status.return_value = None
             mock_post.json.return_value = {"id": "999"}
-            with patch("inkling_agent.world.requests.post", return_value=mock_post):
+            with patch("qwen4_agent.world.requests.post", return_value=mock_post):
                 self.assertIn("id=999", tool_discord_send("12345", "Hello from Colab"))
 
             mock_jf = MagicMock()
             mock_jf.raise_for_status.return_value = None
             mock_jf.json.return_value = {"ServerName": "HomeJellyfin", "Version": "10.9.0", "OperatingSystem": "Linux", "Id": "jf1"}
-            with patch("inkling_agent.world.requests.get", return_value=mock_jf):
+            with patch("qwen4_agent.world.requests.get", return_value=mock_jf):
                 self.assertIn("HomeJellyfin", tool_jellyfin_query("status"))
 
     def test_visual_feedback_artifact_endpoint_and_self_reflection(self):
         import threading
         import requests
-        from inkling_agent.agent import ToolAgent, stream_agent
-        from inkling_agent.feedback import queue_visual_feedback
-        from inkling_agent.harness import CodingHarness
-        from inkling_agent.memory import MEMORY_CONFIG, configure_memory
-        from inkling_agent.telemetry import load_self_knowledge_context, tool_self_log_lesson, tool_self_reflect
-        from inkling_agent.tools import execute_tool_call
-        from inkling_agent.ui import create_web_server
+        from qwen4_agent.agent import ToolAgent, stream_agent
+        from qwen4_agent.feedback import queue_visual_feedback
+        from qwen4_agent.harness import CodingHarness
+        from qwen4_agent.memory import MEMORY_CONFIG, configure_memory
+        from qwen4_agent.telemetry import load_self_knowledge_context, tool_self_log_lesson, tool_self_reflect
+        from qwen4_agent.tools import execute_tool_call
+        from qwen4_agent.ui import create_web_server
 
         prev_repo = MEMORY_CONFIG.repo_dir
         prev_custom = MEMORY_CONFIG.custom_memory_dir
@@ -1453,7 +1480,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
 
                 # Verify artifact HTTP endpoint serves raw PNG bytes
                 cfg = {"tier": "L4", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
-                agent = ToolAgent(cfg, "inkling-2", client=MagicMock())
+                agent = ToolAgent(cfg, "qwen4-35b", client=MagicMock())
                 harness = CodingHarness(agent=agent, mode="auto")
                 harness.auto_save_sessions = False
                 srv = create_web_server(agent, harness=harness, host="127.0.0.1", port=0, quiet=True)
@@ -1512,7 +1539,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
 
                 mock_client = MagicMock()
                 mock_client.chat.completions.create.side_effect = [iter([tc_chunk]), iter([final_chunk])]
-                chunks = list(stream_agent(mock_client, "inkling-2", "Inspect frame", include_memory=False))
+                chunks = list(stream_agent(mock_client, "qwen4-35b", "Inspect frame", include_memory=False))
                 joined = chunks[-1]
                 self.assertIn("[Visual Feedback: Image: frame.png](/api/artifact/", joined)
                 self.assertIn("I can see the rendered PNG.", joined)

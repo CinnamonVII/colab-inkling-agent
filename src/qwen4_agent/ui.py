@@ -67,8 +67,8 @@ def build_status_payload(harness: CodingHarness) -> dict[str, Any]:
             {"name": n, "status": e.status, "transport": e.transport}
             for n, e in MCP_HUB.servers.items()
         ],
-        "default_temp": float(harness.agent.config.get("default_temp", 0.6)),
-        "default_top_p": float(harness.agent.config.get("default_top_p", 1.0)),
+        "default_temp": float(harness.agent.config.get("default_temp", 1.0)),
+        "default_top_p": float(harness.agent.config.get("default_top_p", 0.95)),
         "world": get_world_readiness(),
     }
 
@@ -679,7 +679,7 @@ def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess
     except ImportError:
         return None, None
 
-    key_dir = tempfile.mkdtemp(prefix="inkling_pinggy_")
+    key_dir = tempfile.mkdtemp(prefix="qwen4_pinggy_")
     key_path = Path(key_dir) / "id_ed25519"
     try:
         subprocess.run(
@@ -878,7 +878,7 @@ def launch_ui(
                 )
             if not links:
                 links.append(f'<a href="{local_url}" target="_blank" rel="noopener noreferrer">{local_url}</a>')
-            display(HTML("<p><strong>Inkling Workbench Ready:</strong> " + " | ".join(links) + "</p>"))
+            display(HTML("<p><strong>Qwen 4 Workbench Ready:</strong> " + " | ".join(links) + "</p>"))
         except Exception:
             pass
 

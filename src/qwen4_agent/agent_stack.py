@@ -40,7 +40,7 @@ class AgentStackConfig:
 
     @staticmethod
     def _default_repo_dir() -> Path:
-        env_dir = os.environ.get("INKLING_AGENT_STACK_DIR")
+        env_dir = os.environ.get("QWEN4_AGENT_STACK_DIR")
         if env_dir:
             return Path(env_dir).expanduser().resolve()
         if Path("/content").exists():

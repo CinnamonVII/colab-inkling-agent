@@ -115,7 +115,7 @@ def pop_pending_images() -> list[str]:
 
 
 def _artifact_temp_path(prefix: str, suffix: str = ".png") -> Path:
-    d = Path(tempfile.gettempdir()) / "inkling_visuals"
+    d = Path(tempfile.gettempdir()) / "qwen4_visuals"
     d.mkdir(parents=True, exist_ok=True)
     return d / f"{prefix}_{uuid.uuid4().hex[:8]}{suffix}"
 
@@ -271,15 +271,15 @@ def tool_render_blender_preview(
             + "        except Exception:\n"
             + "            continue\n"
         )
-        + "out_path = os.environ['INKLING_BLENDER_OUT']\n"
+        + "out_path = os.environ['QWEN4_BLENDER_OUT']\n"
         + "scene.render.filepath = out_path\n"
         + "bpy.ops.render.render(write_still=True)\n"
     )
 
     if host.strip():
         remote_tag = uuid.uuid4().hex[:8]
-        remote_script = f"/tmp/inkling_render_{remote_tag}.py"
-        remote_png = f"/tmp/inkling_render_{remote_tag}.png"
+        remote_script = f"/tmp/qwen4_render_{remote_tag}.py"
+        remote_png = f"/tmp/qwen4_render_{remote_tag}.png"
         local_script = _artifact_temp_path("blender_driver", ".py")
         local_script.write_text(driver_py, encoding="utf-8")
         try:
@@ -289,7 +289,7 @@ def tool_render_blender_preview(
 
             blend_arg = shlex.quote(blend_path.strip()) if blend_path.strip() else ""
             cmd = (
-                f"INKLING_BLENDER_OUT={shlex.quote(remote_png)} "
+                f"QWEN4_BLENDER_OUT={shlex.quote(remote_png)} "
                 f"blender -b {blend_arg} --python {shlex.quote(remote_script)}"
             )
             run_out = tool_ssh_exec(host=host.strip(), command=cmd, timeout=180)
@@ -329,7 +329,7 @@ def tool_render_blender_preview(
             cmd.append(str(Path(blend_path).expanduser()))
         cmd.extend(["--python", str(local_script)])
         env = dict(**__import__("os").environ)
-        env["INKLING_BLENDER_OUT"] = str(out_png)
+        env["QWEN4_BLENDER_OUT"] = str(out_png)
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
         if proc.returncode != 0 or not out_png.exists():
             err = (proc.stderr or proc.stdout).strip()[:800]
@@ -364,7 +364,7 @@ def tool_ssh_screenshot(host: str, remote_path: str = "", display: str = ":0") -
             f"Artifact: {meta['url']} (attached for visual inspection on the next step)"
         )
 
-    remote_tmp = f"/tmp/inkling_shot_{uuid.uuid4().hex[:8]}.png"
+    remote_tmp = f"/tmp/qwen4_shot_{uuid.uuid4().hex[:8]}.png"
     capture_cmd = (
         f"DISPLAY={shlex.quote(display)} WAYLAND_DISPLAY=${{WAYLAND_DISPLAY:-wayland-0}} "
         f"XDG_RUNTIME_DIR=${{XDG_RUNTIME_DIR:-/run/user/$(id -u)}} "

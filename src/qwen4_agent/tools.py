@@ -550,7 +550,7 @@ def tool_fetch_url(url: str, max_chars: int = 6000) -> str:
     if not target:
         return "ERROR: `url` must not be empty."
     headers = {
-        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) InklingAgent/1.0",
+        "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Qwen4Agent/1.0",
         "Accept": "text/html,application/json,text/plain,*/*;q=0.8",
     }
     last_exc: Exception | None = None
@@ -1372,7 +1372,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "slug": {"type": "string", "description": "WordPress.org plugin slug (e.g. 'contact-form-7')."},
-                    "dest_dir": {"type": "string", "description": "Optional extraction directory (defaults to /tmp/inkling_audits)."},
+                    "dest_dir": {"type": "string", "description": "Optional extraction directory (defaults to /tmp/qwen4_audits)."},
                 },
                 "required": ["slug"],
             },
@@ -1387,7 +1387,7 @@ TOOL_SCHEMAS = [
                 "type": "object",
                 "properties": {
                     "package": {"type": "string", "description": "npm package name with optional @version (e.g. 'express' or '@scope/pkg@1.0.0')."},
-                    "dest_dir": {"type": "string", "description": "Optional extraction directory (defaults to /tmp/inkling_audits)."},
+                    "dest_dir": {"type": "string", "description": "Optional extraction directory (defaults to /tmp/qwen4_audits)."},
                 },
                 "required": ["package"],
             },

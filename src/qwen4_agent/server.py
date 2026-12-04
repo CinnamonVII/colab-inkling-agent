@@ -111,6 +111,23 @@ def build_server_command(config: dict) -> tuple[list[str], str, dict[str, str] |
         ]
         if config.get("kv_cache_quant", True):
             cmd.extend(["-ctk", "q8_0", "-ctv", "q8_0"])
+        # Qwen4's ~11-22 GB per-layer token embedding (engram) can live in host
+        # memory/SSD via mmap while the MoE weights stay on the GPU. This is what
+        # lets the 4-bit quant fit a 24 GB L4 and leaves room for the KV cache.
+        if config.get("offload_engram", True):
+            cmd += ["--load-mode", "mmap", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU"]
+        # MTP speculative decoding is built into every Unsloth Qwen4 quant.
+        # Depth 2 is the recommended default (depth 3+ is slower in practice).
+        mtp_draft = int(config.get("mtp_draft", 0) or 0)
+        if mtp_draft > 0:
+            cmd += ["--spec-type", "draft-mtp", "--spec-draft-n-max", str(mtp_draft)]
+        # Server-side defaults also apply to calls that omit sampling params.
+        cmd += [
+            "--temp", str(config.get("default_temp", 1.0)),
+            "--top-p", str(config.get("default_top_p", 0.95)),
+            "--top-k", str(config.get("default_top_k", 20)),
+            "--min-p", str(config.get("default_min_p", 0.0)),
+        ]
         if config.get("enable_vision") is False:
             cmd.append("--no-mmproj")
         return cmd, f"http://127.0.0.1:{port}/health", None
@@ -120,6 +137,7 @@ def build_server_command(config: dict) -> tuple[list[str], str, dict[str, str] |
             "vllm",
             "serve",
             model_ref,
+            "--trust-remote-code",
             "--host",
             "127.0.0.1",
             "--port",
@@ -130,12 +148,19 @@ def build_server_command(config: dict) -> tuple[list[str], str, dict[str, str] |
             "0.90",
             "--max-model-len",
             str(ctx_len),
+            "--enable-prefix-caching",
             "--enable-auto-tool-choice",
             "--tool-call-parser",
-            "openai",
+            "qwen4",
             "--reasoning-parser",
-            "openai_gptoss",
+            "qwen4",
         ]
+        mtp_draft = int(config.get("mtp_draft", 0) or 0)
+        if mtp_draft > 0:
+            cmd += [
+                "--speculative-config",
+                '{"method":"mtp","num_speculative_tokens":3,"index_share_for_mtp_iteration":true}',
+            ]
         return cmd, f"http://127.0.0.1:{port}/health", None
 
     if backend == "ollama":

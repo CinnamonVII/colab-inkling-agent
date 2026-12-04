@@ -694,7 +694,7 @@ def run_cli(
         harness.run_turn(prompt)
         return harness
 
-    print(f"Inkling Coding Harness | {agent.model_name} | mode={harness.mode}")
+    print(f"Qwen 4 Coding Harness | {agent.model_name} | mode={harness.mode}")
     print("Type a coding task or `/help` for commands (`/mode`, `/compact`, `/diff`, `/undo`, `/exit`).\n")
 
     while True:
@@ -734,8 +734,8 @@ def main() -> None:
     parser.add_argument("--workdir", default=".", help="Workspace directory.")
     parser.add_argument("--mode", default="auto", choices=list(VALID_MODES), help="Tool approval mode.")
     parser.add_argument("--context-len", type=int, default=32768, help="Server context window for compaction math.")
-    parser.add_argument("--temp", type=float, default=0.6, help="Sampling temperature.")
-    parser.add_argument("--top-p", type=float, default=1.0, help="Top-p sampling.")
+    parser.add_argument("--temp", type=float, default=1.0, help="Sampling temperature (Qwen4 thinking mode).")
+    parser.add_argument("--top-p", type=float, default=0.95, help="Top-p sampling.")
     parser.add_argument("--sync-stack", action="store_true", help="Sync CinnamonVII/agent-stack before starting.")
     parser.add_argument("-p", "--prompt", default=None, help="Run one prompt non-interactively and exit.")
     args = parser.parse_args()
@@ -752,6 +752,9 @@ def main() -> None:
         "context_len": int(args.context_len),
         "default_temp": float(args.temp),
         "default_top_p": float(args.top_p),
+        "default_top_k": 20,
+        "default_min_p": 0.0,
+        "default_presence_penalty": 0.0,
     }
     agent = ToolAgent(config=cfg, model_name=model_name)
     run_cli(agent=agent, workdir=args.workdir, mode=args.mode, prompt=args.prompt)

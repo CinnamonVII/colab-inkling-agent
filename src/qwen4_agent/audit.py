@@ -64,7 +64,7 @@ def _truncate(text: str, limit: int = MAX_AUDIT_OUTPUT_CHARS) -> str:
 
 
 def _audit_workspace_root() -> Path:
-    root = Path(tempfile.gettempdir()) / "inkling_audits"
+    root = Path(tempfile.gettempdir()) / "qwen4_audits"
     root.mkdir(parents=True, exist_ok=True)
     return root
 
@@ -115,7 +115,7 @@ def tool_audit_fetch_wp_plugin(slug: str, dest_dir: str = "") -> str:
 
     api_url = f"https://api.wordpress.org/plugins/info/1.2/?action=plugin_information&slug={quote(clean_slug)}"
     try:
-        meta_resp = requests.get(api_url, timeout=20, headers={"User-Agent": "InklingAudit/1.0"})
+        meta_resp = requests.get(api_url, timeout=20, headers={"User-Agent": "Qwen4Audit/1.0"})
         meta_resp.raise_for_status()
         meta = meta_resp.json()
     except Exception as exc:
@@ -137,7 +137,7 @@ def tool_audit_fetch_wp_plugin(slug: str, dest_dir: str = "") -> str:
     target_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        zip_resp = requests.get(dl_url, timeout=60, headers={"User-Agent": "InklingAudit/1.0"})
+        zip_resp = requests.get(dl_url, timeout=60, headers={"User-Agent": "Qwen4Audit/1.0"})
         zip_resp.raise_for_status()
         file_count = _safe_extract_zip(zip_resp.content, target_dir)
     except Exception as exc:
@@ -185,7 +185,7 @@ def tool_audit_fetch_npm_package(package: str, dest_dir: str = "") -> str:
 
     api_url = f"https://registry.npmjs.org/{quote(pkg_name, safe='@/')}/{quote(version, safe='')}"
     try:
-        meta_resp = requests.get(api_url, timeout=20, headers={"User-Agent": "InklingAudit/1.0"})
+        meta_resp = requests.get(api_url, timeout=20, headers={"User-Agent": "Qwen4Audit/1.0"})
         meta_resp.raise_for_status()
         meta = meta_resp.json()
     except Exception as exc:
@@ -206,7 +206,7 @@ def tool_audit_fetch_npm_package(package: str, dest_dir: str = "") -> str:
     target_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        tb_resp = requests.get(tarball_url, timeout=60, headers={"User-Agent": "InklingAudit/1.0"})
+        tb_resp = requests.get(tarball_url, timeout=60, headers={"User-Agent": "Qwen4Audit/1.0"})
         tb_resp.raise_for_status()
         file_count = _safe_extract_tar(tb_resp.content, target_dir)
     except Exception as exc:
