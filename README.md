@@ -27,9 +27,14 @@ All tiers use Unsloth dynamic v3.1 GGUFs: built-in MTP draft head (~1.2-1.4x fas
 - `mcp_list_servers` / `mcp_list_tools` / `mcp_call` — live MCP client bridging remote HTTP and local stdio MCP servers from `agent-stack/data/mcp.json`
 - `ssh_hosts` / `ssh_exec` / `ssh_scp` — OpenSSH remote execution & file transfer (configure `SSH_PRIVATE_KEY` + optional `SSH_HOSTS_JSON` in Colab Secrets)
 
-## Coding Harness (`CodingHarness` + `qwen4` CLI + `/eval`)
+## Coding Harnesses (Claude Code CLI default + custom `CodingHarness` + `/eval`)
 
-Designed specifically to keep prompt overhead lean inside Qwen 4's context window while providing Claude Code / Codex / Antigravity workflows in both the custom **Web Workbench UI** (`ui.py` over SSE + `cloudflared`/Colab proxy) and **terminal CLI**:
+Two terminal front-ends share the same local Qwen server:
+
+- **Claude Code CLI (default):** `qwen4` / `qwen4-claude` launch Anthropic's real `claude` CLI against the local model. Everything is wired automatically: Node.js + `@anthropic-ai/claude-code` install if missing, a local LiteLLM proxy exposes the Anthropic Messages API (`/v1/messages`) in front of the tier's OpenAI-compatible server, and `ANTHROPIC_BASE_URL` / auth token / model aliases / context window are exported for the session. No manual `export`s or proxy setup. `qwen4-claude --prepare` wires it and tells you to run `claude` yourself; `--permission-mode`, `--proxy-port`, `-p` and `--claude-arg` are forwarded.
+- **Custom harness (kept, used by the Web UI):** `qwen4 --harness custom` runs the built-in lean harness, designed to keep prompt overhead low inside Qwen 4's context window. It also drives the **Web Workbench UI** (`ui.py` over SSE + `cloudflared`/Colab proxy).
+
+Custom-harness features:
 
 - **Project Context:** Auto-loads `AGENTS.md` / `CLAUDE.md` from the active workspace.
 - **Approval Modes (`/mode auto | ask | plan`):** Full auto execution, per-tool confirmation, or read-only planning mode.
@@ -37,7 +42,9 @@ Designed specifically to keep prompt overhead lean inside Qwen 4's context windo
 - **Session Persistence (`/sessions`, `/save`, `/resume`):** Auto-saves chats + todos to `memory/sessions/` and optionally pushes them to GitHub.
 - **Live Telemetry & Benchmarks (`/status`, `/eval`):** Live `tok/s` & TTFT tracking per turn plus repeatable `qwen4-eval` tool-use benchmarks.
 - **Auto-Compaction (`/compact`):** Automatically summarizes older turns at 75% of the model's context limit while keeping recent turns verbatim.
-- **Terminal CLI:** Run `qwen4` (interactive REPL) or `qwen4 -p "Fix failing test"` in a Colab Terminal once the local server is up.
+- **Terminal CLI:** Run `qwen4` (Claude Code by default, or `--harness custom` for the built-in REPL) or `qwen4 -p "Fix failing test"` in a Colab Terminal once the local server is up.
+
+> **L4 context note:** Claude Code carries a large system prompt, so the L4's default 32K window is tight. Raise `CONTEXT_LEN_OVERRIDE` (e.g. 49152) if the GPU has headroom; the launcher passes the server window to Claude Code via `CLAUDE_CODE_MAX_CONTEXT_TOKENS` so auto-compaction triggers at the right size.
 
 ## Auto-Syncing Skills & MCPs from `agent-stack`
 

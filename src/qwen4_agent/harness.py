@@ -1,9 +1,16 @@
-"""Claude Code / Codex / Antigravity-style coding harness and interactive CLI."""
+"""Custom Claude Code / Codex / Antigravity-style coding harness and interactive CLI.
+
+This built-in harness is kept in full (it also powers the Web Workbench UI).
+Since Claude Code is now available on the VM, the ``qwen4`` CLI defaults to the
+real Claude Code harness from :mod:`qwen4_agent.claude_harness`; use
+``qwen4 --harness custom`` to get this interactive REPL instead.
+"""
 
 from __future__ import annotations
 
 import argparse
 import difflib
+import os
 import re
 import subprocess
 import time
@@ -729,16 +736,41 @@ def _discover_served_model(base_url: str, fallback: str = "local-model") -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Interactive coding-agent harness CLI for local OpenAI server.")
+    parser.add_argument(
+        "--harness",
+        default=os.environ.get("QWEN4_HARNESS", "claude"),
+        choices=["claude", "custom"],
+        help="Interface harness: real Claude Code CLI (default) or the built-in custom REPL.",
+    )
     parser.add_argument("--base-url", default="http://127.0.0.1:8000/v1", help="OpenAI-compatible server base URL.")
     parser.add_argument("--model", default="", help="Model ID (auto-detected from /v1/models if omitted).")
     parser.add_argument("--workdir", default=".", help="Workspace directory.")
-    parser.add_argument("--mode", default="auto", choices=list(VALID_MODES), help="Tool approval mode.")
-    parser.add_argument("--context-len", type=int, default=32768, help="Server context window for compaction math.")
+    parser.add_argument("--mode", default="auto", choices=list(VALID_MODES), help="Tool approval mode (custom harness).")
+    parser.add_argument(
+        "--permission-mode",
+        default="auto",
+        choices=["auto", "acceptEdits", "manual", "dontAsk", "plan", "bypassPermissions"],
+        help="Claude Code permission mode (claude harness).",
+    )
+    parser.add_argument("--context-len", type=int, default=0, help="Server context window (0 = auto for Claude Code).")
     parser.add_argument("--temp", type=float, default=1.0, help="Sampling temperature (Qwen4 thinking mode).")
     parser.add_argument("--top-p", type=float, default=0.95, help="Top-p sampling.")
     parser.add_argument("--sync-stack", action="store_true", help="Sync CinnamonVII/agent-stack before starting.")
     parser.add_argument("-p", "--prompt", default=None, help="Run one prompt non-interactively and exit.")
     args = parser.parse_args()
+
+    if args.harness == "claude":
+        from .claude_harness import launch_claude_code
+
+        result = launch_claude_code(
+            base_url=args.base_url,
+            model=args.model,
+            workdir=args.workdir,
+            context_len=args.context_len,
+            prompt=args.prompt,
+            permission_mode=args.permission_mode,
+        )
+        raise SystemExit(result.exit_code)
 
     if args.sync_stack:
         configure_agent_stack()
@@ -749,7 +781,7 @@ def main() -> None:
         "tier": "CLI",
         "backend": "openai",
         "api_base_url": args.base_url,
-        "context_len": int(args.context_len),
+        "context_len": int(args.context_len or 32768),
         "default_temp": float(args.temp),
         "default_top_p": float(args.top_p),
         "default_top_k": 20,

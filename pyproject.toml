@@ -20,6 +20,7 @@ dependencies = [
 
 [project.scripts]
 qwen4 = "qwen4_agent.harness:main"
+qwen4-claude = "qwen4_agent.claude_harness:main"
 qwen4-bootstrap = "qwen4_agent.bootstrap:main"
 qwen4-eval = "qwen4_agent.evals:main"
 

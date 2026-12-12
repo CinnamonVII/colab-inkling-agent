@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .agent import ToolAgent
 from .agent_stack import DEFAULT_AGENT_STACK_URL, configure_agent_stack, sync_agent_stack
+from .claude_harness import launch_claude_code
 from .config import (
     DEFAULT_A100_40_MODEL,
     DEFAULT_A100_80_MODEL,
@@ -117,6 +118,7 @@ def run_all(
     run_smoke_test: bool = True,
     launch_web_ui: bool = True,
     launch_cli: bool = False,
+    cli_harness: str = "claude",
     share: bool = True,
     repo_dir: str | Path | None = None,
     branch: str = "main",
@@ -154,7 +156,16 @@ def run_all(
         sync_interval_s=sync_interval_s,
     )
     if launch_cli:
-        run_cli(agent=agent)
+        if cli_harness == "claude":
+            # Real Claude Code CLI, auto-wired to this VM's Qwen server.
+            launch_claude_code(
+                base_url=agent.config["api_base_url"],
+                model=agent.model_name,
+                workdir=repo_dir or ".",
+                context_len=int(agent.config.get("context_len", 0)),
+            )
+        else:
+            run_cli(agent=agent)
     elif launch_web_ui:
         launch_ui(agent, harness=agent.harness, share=share, debug=False)
     return agent

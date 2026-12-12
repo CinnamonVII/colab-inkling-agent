@@ -8,6 +8,7 @@ from .agent_stack import (
     sync_agent_stack,
 )
 from .bootstrap import bootstrap_setup, run_all
+from .claude_harness import launch_claude_code
 from .config import detect_gpu_and_tier, resolve_tier_config
 from .evals import run_eval_suite
 from .harness import CodingHarness, run_cli
@@ -41,6 +42,7 @@ __all__ = [
     "configure_memory",
     "detect_gpu_and_tier",
     "execute_tool_call",
+    "launch_claude_code",
     "list_sessions",
     "load_memory_context",
     "load_session",

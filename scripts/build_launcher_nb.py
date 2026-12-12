@@ -23,6 +23,7 @@ CONTEXT_LEN_OVERRIDE = 0  # @param {type:"integer"}
 RUN_SMOKE_TEST = True  # @param {type:"boolean"}
 LAUNCH_WEB_UI = True  # @param {type:"boolean"}
 LAUNCH_CLI = False  # @param {type:"boolean"}
+CLI_HARNESS = "claude"  # @param ["claude", "custom"]
 AUTO_SYNC_MEMORY = True  # @param {type:"boolean"}
 MEMORY_REPO_URL = ""  # @param {type:"string"}
 SYNC_AGENT_STACK = True  # @param {type:"boolean"}
@@ -34,6 +35,8 @@ GITHUB_TOKEN = ""  # @param {type:"string"}
 # @markdown - `MEMORY_REPO_URL` (or `MEMORY_DIR` on Drive): private repo for living continuity (`profile.json`, `facts.json`, `journal.jsonl`, `telemetry.json`)
 # @markdown - `SSH_PRIVATE_KEY` + `SSH_HOSTS_JSON`: reach your PC (`deck`), Blender, and modding projects (supports `proxy_command` for Cloudflare Tunnel SSH)
 # @markdown - `DISCORD_BOT_TOKEN`: live Spade-Bot / Discord bridge | `JELLYFIN_URL` + `JELLYFIN_API_KEY`: Jellyfin library bridge
+# @markdown
+# @markdown **Terminal harness:** after this cell starts the server, open a Colab Terminal and run `qwen4` (or `qwen4-claude`) to get the real Claude Code CLI auto-wired to the local model. The built-in custom harness stays available with `qwen4 --harness custom` and powers the Web Workbench UI.
 
 repo_dir = Path("/content/colab-qwen4-agent") if Path("/content").exists() else Path.cwd() / "colab-qwen4-agent"
 
@@ -72,6 +75,7 @@ agent = run_all(
     run_smoke_test=RUN_SMOKE_TEST,
     launch_web_ui=LAUNCH_WEB_UI,
     launch_cli=LAUNCH_CLI,
+    cli_harness=CLI_HARNESS,
     share=True,
     repo_dir=repo_dir,
     branch=BRANCH,
@@ -99,7 +103,9 @@ Click **Run** on the single cell below after selecting **L4** or **A100** in **R
 
 Sampling uses Qwen 4's thinking-mode defaults: `temp=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`. Uncensored/Heretic GGUF alternatives are in the dropdowns.
 
-Equipped with 7 built-in tools: `run_python`, `run_bash`, `read_file`, `write_file`, `list_files`, `web_search`, and `fetch_url`."""
+Equipped with 7 built-in tools: `run_python`, `run_bash`, `read_file`, `write_file`, `list_files`, `web_search`, and `fetch_url`.
+
+**Default terminal harness:** Claude Code CLI. Open a Colab Terminal after the server is up and run `qwen4` (or `qwen4-claude`) - Node, the Claude Code CLI, and the LiteLLM Anthropic-API bridge are installed and wired to the local Qwen server automatically. The built-in custom harness is unchanged and still available via `qwen4 --harness custom` (it also drives the Web Workbench UI)."""
 md_lines = [line + "\n" for line in md_text.strip("\n").splitlines()]
 md_lines[-1] = md_lines[-1].rstrip("\n")
 
