@@ -78,7 +78,7 @@ class TestTierAndServerConfig(unittest.TestCase):
         cfg = resolve_tier_config(vram_gb=23.9, gpu_name="NVIDIA L4")
         self.assertEqual(cfg["tier"], "L4_24GB")
         self.assertEqual(cfg["backend"], "llama")
-        self.assertEqual(cfg["model_ref"], "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS")
+        self.assertEqual(cfg["model_ref"], "nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS")
         self.assertEqual(cfg["default_temp"], 1.0)
         self.assertEqual(cfg["default_top_p"], 0.95)
         self.assertEqual(cfg["default_top_k"], 20)

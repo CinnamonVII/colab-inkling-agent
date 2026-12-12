@@ -15,7 +15,7 @@ REPO_URL = "https://github.com/CinnamonVII/colab-inkling-agent.git"  # @param {t
 BRANCH = "main"  # @param {type:"string"}
 TIER_OVERRIDE = "auto"  # @param ["auto", "L4_24GB", "A100_40GB", "A100_80GB"]
 # Unsloth dynamic GGUFs are fastest/most accurate; engram is auto-offloaded to CPU.
-L4_MODEL = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS"  # @param ["unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:IQ4_XS", "kitaniai/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"]
+L4_MODEL = "nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS"  # @param ["nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS", "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:IQ4_XS", "kitaniai/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"]
 A100_40_MODEL = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M"  # @param ["unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:Q5_K_M"]
 A100_80_BACKEND = "llama"  # @param ["llama", "vllm", "ollama"]
 A100_80_MODEL = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL"  # @param ["unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:Q8_0"]
@@ -93,7 +93,7 @@ md_text = """# One-Cell Auto-Tiered Qwen 4 + Tools
 
 Click **Run** on the single cell below after selecting **L4** or **A100** in **Runtime -> Change runtime type**. All tiers use Unsloth dynamic GGUFs with built-in MTP speculative decoding (~1.2-1.4x faster decode) and CPU-offloaded engram so the model fits the GPU:
 
-- **NVIDIA L4 (24 GB):** `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS` (~20.5 GB on GPU) via `llama.cpp` (`--jinja`, `draft-mtp` depth 2, `32K` ctx)
+- **NVIDIA L4 (24 GB):** `nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS` (~20.5 GB on GPU) via `llama.cpp` (`--jinja`, `draft-mtp` depth 2, `32K` ctx)
 - **NVIDIA A100 (40 GB):** `unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M` (~27 GB on GPU) via `llama.cpp` (`--jinja`, `draft-mtp` depth 2, `64K` ctx)
 - **NVIDIA A100 (80 GB):** `unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL` (~40.5 GB on GPU) via `llama.cpp` (`128K` ctx); `vLLM` (FP8 + `qwen4` parsers) or Ollama also available
 

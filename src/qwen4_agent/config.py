@@ -6,7 +6,8 @@ from __future__ import annotations
 # head, swappable engram (PLE) table, mmproj for vision, and the lowest KLD at a
 # given size. Sizes below are GPU-resident weights with the engram kept on CPU.
 QWEN4_GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
-DEFAULT_L4_24_MODEL = f"{QWEN4_GGUF_REPO}:UD-IQ4_XS"  # ~20.5 GB on GPU
+L4_GGUF_REPO = "nokeepai/Qwen4-35B-A3B-Unbound-GGUF"
+DEFAULT_L4_24_MODEL = f"{L4_GGUF_REPO}:IQ4_XS"  # ~20.5 GB on GPU
 DEFAULT_A100_40_MODEL = f"{QWEN4_GGUF_REPO}:UD-Q5_K_M"  # ~27.0 GB on GPU
 DEFAULT_A100_80_MODEL = f"{QWEN4_GGUF_REPO}:UD-Q8_K_XL"  # ~40.5 GB on GPU
 DEFAULT_A100_80_VLLM_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
