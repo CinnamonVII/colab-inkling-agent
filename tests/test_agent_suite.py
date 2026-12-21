@@ -207,6 +207,29 @@ class TestAgentStreamingLoop(unittest.TestCase):
         self.assertIn("42", final_text)
         self.assertIn("The answer is 42.", final_text)
 
+    def test_sampling_extras_use_extra_body(self):
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = [iter([_make_chunk(content="ok")])]
+
+        list(
+            stream_agent(
+                mock_client,
+                "qwen4-35b",
+                "Hi",
+                tools_enabled=False,
+                include_memory=False,
+                top_k=20,
+                min_p=0.01,
+                presence_penalty=0.5,
+            )
+        )
+
+        kwargs = mock_client.chat.completions.create.call_args.kwargs
+        self.assertNotIn("top_k", kwargs)
+        self.assertNotIn("min_p", kwargs)
+        self.assertEqual(kwargs["extra_body"], {"top_k": 20, "min_p": 0.01})
+        self.assertEqual(kwargs["presence_penalty"], 0.5)
+
     def test_fallback_raw_tool_call_parser(self):
         calls = extract_fallback_tool_calls(
             'Sure:\n<tool_call>{"name": "run_bash", "arguments": {"command": "echo hi"}}</tool_call>',

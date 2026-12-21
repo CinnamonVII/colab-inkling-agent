@@ -282,10 +282,16 @@ def stream_agent(
     verification_nudges = 0
 
     extra_sampling: dict[str, Any] = {}
+    # top_k/min_p are llama.cpp sampling knobs, not OpenAI API parameters: the
+    # SDK rejects them as keyword arguments, so they travel in extra_body and
+    # are merged into the request JSON the server reads.
+    extra_body: dict[str, Any] = {}
     if top_k is not None:
-        extra_sampling["top_k"] = int(top_k)
+        extra_body["top_k"] = int(top_k)
     if min_p is not None:
-        extra_sampling["min_p"] = float(min_p)
+        extra_body["min_p"] = float(min_p)
+    if extra_body:
+        extra_sampling["extra_body"] = extra_body
     if presence_penalty is not None:
         extra_sampling["presence_penalty"] = float(presence_penalty)
     if reasoning_effort:
