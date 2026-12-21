@@ -10,7 +10,7 @@ One-cell Google Colab Pro launcher that automatically detects your attached GPU,
 | **NVIDIA A100 (40 GB)** | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M` | ~27 GB (engram on CPU) | same llama.cpp flags + MTP depth 2 | `64K` ctx, `temp=1.0`, `top_p=0.95`, `top_k=20` |
 | **NVIDIA A100 (80 GB)** | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL` | ~40.5 GB (engram on CPU) | same llama.cpp flags + MTP depth 2; `vLLM` FP8 + `--tool-call-parser qwen4 --reasoning-parser qwen4` optional (H100+; A100 has no native FP8) | `128K` ctx, `temp=1.0`, `top_p=0.95`, `top_k=20` |
 
-All tiers use Unsloth dynamic v3.1 GGUFs: built-in MTP draft head (~1.2-1.4x faster decode at depth 2), swappable engram table, `mmproj` for vision, and the lowest measured KLD at each size. Uncensored/Heretic GGUF alternatives are selectable in the Colab launcher dropdowns.
+All tiers use Unsloth dynamic v3.1 GGUFs: built-in MTP draft head (~1.2-1.4x faster decode at depth 2), swappable engram table, `mmproj` for vision, and the lowest measured KLD at each size. Uncensored/Heretic GGUF alternatives and `ecogpt/humanizer-mini-27b-GGUF` (a Qwen3.5-based writing-voice model; `IQ4_XS` / `Q5_K_M` / `Q8_0` per tier) are selectable in the Colab launcher dropdowns. Qwen4-only flags (MTP speculative decoding, engram CPU offload) are applied automatically only when the selected model is a Qwen4 build, so alternative models start cleanly.
 
 ## Built-in Tools
 

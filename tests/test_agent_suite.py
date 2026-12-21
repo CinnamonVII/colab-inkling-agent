@@ -107,6 +107,37 @@ class TestTierAndServerConfig(unittest.TestCase):
         self.assertIn("unsloth/Qwen4-35B-A3B-GGUF", cfg["model_ref"])
         self.assertEqual(cfg["context_len"], 65536)
 
+    def test_qwen4_model_keeps_mtp_and_engram_flags(self):
+        cfg = resolve_tier_config(vram_gb=23.9, gpu_name="NVIDIA L4")
+        self.assertTrue(cfg["is_qwen4"])
+        self.assertEqual(cfg["mtp_draft"], 2)
+        self.assertTrue(cfg["offload_engram"])
+        cmd, _, _ = build_server_command(cfg)
+        self.assertIn("--spec-type", cmd)
+        self.assertEqual(cmd[cmd.index("--spec-draft-n-max") + 1], "2")
+        self.assertIn("per_layer_token_embd=CPU", cmd)
+
+    def test_non_qwen4_model_disables_qwen4_only_flags(self):
+        for vram_gb, model_kwarg, model_ref in (
+            (23.9, "l4_24_model", "ecogpt/humanizer-mini-27b-GGUF:IQ4_XS"),
+            (42.4, "a100_40_model", "ecogpt/humanizer-mini-27b-GGUF:Q5_K_M"),
+            (85.0, "a100_80_model", "ecogpt/humanizer-mini-27b-GGUF:Q8_0"),
+        ):
+            with self.subTest(model_ref=model_ref):
+                cfg = resolve_tier_config(
+                    vram_gb=vram_gb, gpu_name="Test GPU", **{model_kwarg: model_ref}
+                )
+                self.assertEqual(cfg["model_ref"], model_ref)
+                self.assertFalse(cfg["is_qwen4"])
+                self.assertEqual(cfg["mtp_draft"], 0)
+                self.assertFalse(cfg["offload_engram"])
+                cmd, _, _ = build_server_command(cfg)
+                self.assertIn("--jinja", cmd)
+                self.assertNotIn("--spec-type", cmd)
+                self.assertNotIn("--spec-draft-n-max", cmd)
+                self.assertNotIn("--load-mode", cmd)
+                self.assertNotIn("per_layer_token_embd=CPU", cmd)
+
     def test_a100_80_default_llama_and_vllm_parsers(self):
         cfg = resolve_tier_config(vram_gb=85.0, gpu_name="NVIDIA A100-SXM4-80GB")
         self.assertEqual(cfg["tier"], "A100_80GB")

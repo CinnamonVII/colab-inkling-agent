@@ -15,10 +15,10 @@ REPO_URL = "https://github.com/CinnamonVII/colab-inkling-agent.git"  # @param {t
 BRANCH = "main"  # @param {type:"string"}
 TIER_OVERRIDE = "auto"  # @param ["auto", "L4_24GB", "A100_40GB", "A100_80GB"]
 # Unsloth dynamic GGUFs are fastest/most accurate; engram is auto-offloaded to CPU.
-L4_MODEL = "nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS"  # @param ["nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS", "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:IQ4_XS", "kitaniai/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M"]
-A100_40_MODEL = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M"  # @param ["unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:Q5_K_M"]
+L4_MODEL = "nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS"  # @param ["nokeepai/Qwen4-35B-A3B-Unbound-GGUF:IQ4_XS", "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:IQ4_XS", "kitaniai/Qwen4-35B-A3B-Uncensored-GGUF:Q4_K_M", "ecogpt/humanizer-mini-27b-GGUF:IQ4_XS"]
+A100_40_MODEL = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M"  # @param ["unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:Q5_K_M", "ecogpt/humanizer-mini-27b-GGUF:Q5_K_M"]
 A100_80_BACKEND = "llama"  # @param ["llama", "vllm", "ollama"]
-A100_80_MODEL = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL"  # @param ["unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:Q8_0"]
+A100_80_MODEL = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL"  # @param ["unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL", "synthetic0x/Qwen4-35B-A3B-Heretic-GGUF:Q8_0", "ecogpt/humanizer-mini-27b-GGUF:Q8_0"]
 CONTEXT_LEN_OVERRIDE = 0  # @param {type:"integer"}
 RUN_SMOKE_TEST = True  # @param {type:"boolean"}
 LAUNCH_WEB_UI = True  # @param {type:"boolean"}
@@ -101,7 +101,7 @@ Click **Run** on the single cell below after selecting **L4** or **A100** in **R
 - **NVIDIA A100 (40 GB):** `unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M` (~27 GB on GPU) via `llama.cpp` (`--jinja`, `draft-mtp` depth 2, `64K` ctx)
 - **NVIDIA A100 (80 GB):** `unsloth/Qwen4-35B-A3B-GGUF:UD-Q8_K_XL` (~40.5 GB on GPU) via `llama.cpp` (`128K` ctx); `vLLM` (FP8 + `qwen4` parsers) or Ollama also available
 
-Sampling uses Qwen 4's thinking-mode defaults: `temp=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`. Uncensored/Heretic GGUF alternatives are in the dropdowns.
+Sampling uses Qwen 4's thinking-mode defaults: `temp=1.0`, `top_p=0.95`, `top_k=20`, `min_p=0.0`. Uncensored/Heretic and `ecogpt/humanizer-mini-27b-GGUF` (Qwen3.5-based writing-voice model) alternatives are in the dropdowns; Qwen4-only flags (MTP speculative decoding, engram CPU offload) are auto-disabled for non-Qwen4 models.
 
 Equipped with 7 built-in tools: `run_python`, `run_bash`, `read_file`, `write_file`, `list_files`, `web_search`, and `fetch_url`.
 

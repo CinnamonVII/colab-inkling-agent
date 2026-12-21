@@ -13,6 +13,17 @@ DEFAULT_A100_80_MODEL = f"{QWEN4_GGUF_REPO}:UD-Q8_K_XL"  # ~40.5 GB on GPU
 DEFAULT_A100_80_VLLM_MODEL = "Qwen/Qwen4-35B-A3B-FP8"
 DEFAULT_A100_80_OLLAMA_MODEL = "qwen4"
 
+
+def _is_qwen4_model(model_ref: str) -> bool:
+    """Whether the selected GGUF is a Qwen4 build (MTP draft head + engram table).
+
+    Every Qwen4 repo used by the launcher has "Qwen4" in its ref. Alternative
+    models (e.g. Qwen3.5-based GGUFs) do not, and must not receive Qwen4-only
+    llama.cpp flags or the server will fail to start.
+    """
+    return "qwen4" in model_ref.lower()
+
+
 # Official Qwen4 thinking-mode sampling settings.
 _QWEN4_SAMPLING = {
     "default_temp": 1.0,
@@ -104,6 +115,14 @@ def resolve_tier_config(
             raise ValueError(f"Unsupported A100_80 backend: {a100_80_backend}")
     else:
         raise ValueError(f"Unsupported tier: {tier}")
+
+    # MTP speculative decoding and the per-layer token embedding (engram)
+    # offload are Qwen4-only. Drop them for any alternative model so the
+    # dropdown options (e.g. Qwen3.5-based humanizer) start cleanly.
+    cfg["is_qwen4"] = _is_qwen4_model(str(cfg["model_ref"]))
+    if not cfg["is_qwen4"]:
+        cfg["mtp_draft"] = 0
+        cfg["offload_engram"] = False
 
     for key, value in _QWEN4_SAMPLING.items():
         cfg.setdefault(key, value)
