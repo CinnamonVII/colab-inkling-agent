@@ -26,6 +26,7 @@ from .memory import (
     save_session,
 )
 from .proc_ssh import BG_MANAGER
+from .slop_check import find_cliches, slop_report, tool_check_slop
 from .tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call
 
 __all__ = [
@@ -42,6 +43,7 @@ __all__ = [
     "configure_memory",
     "detect_gpu_and_tier",
     "execute_tool_call",
+    "find_cliches",
     "launch_claude_code",
     "list_sessions",
     "load_memory_context",
@@ -57,9 +59,11 @@ __all__ = [
     "run_all",
     "run_cli",
     "run_eval_suite",
+    "slop_report",
     "save_session",
     "stream_agent",
     "sync_agent_stack",
+    "tool_check_slop",
     "tool_mcp_call",
     "tool_mcp_list_servers",
     "tool_mcp_list_tools",

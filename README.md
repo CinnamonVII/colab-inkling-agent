@@ -69,3 +69,7 @@ Open [`colab_launcher.ipynb`](colab_launcher.ipynb) (or paste this into any sing
 from qwen4_agent import run_all
 agent = run_all()
 ```
+
+## Slop check
+
+`check_slop` tool / `qwen4_agent.slop_check`: offline English cliche report (spans + density per 100 words) for drafts, inspired by [Slop Sans](https://slopsans.context.dev/) (context-dot-dev). Independent curated list, upstream font/phrase list not copied (license unclear). Web Workbench Settings has an optional Slop Sans toggle (`calt` underlines) that uses a locally installed font if present; the font is not bundled. Hits are not proof of AI authorship; report only, no auto-rewrite.

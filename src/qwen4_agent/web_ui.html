@@ -550,6 +550,16 @@
     .hint-btn:hover {
       color: var(--ink);
     }
+
+    /* Slop Sans (https://slopsans.context.dev/, context-dot-dev): optional
+       cliche underlining via OpenType calt. Font is NOT bundled or hotlinked
+       (upstream license unclear); this uses a locally installed copy if any,
+       otherwise it falls back silently. Attribution link in Settings. */
+    body.slop-sans .answer-block,
+    body.slop-sans .composer textarea {
+      font-family: "Slop Sans", var(--font-sans);
+      font-feature-settings: "calt" 1;
+    }
   </style>
 </head>
 <body>
@@ -613,6 +623,7 @@
         <summary>Settings</summary>
         <div class="settings-grid">
           <label class="setting-row" for="optTools"><span>Enable tools</span><input type="checkbox" id="optTools" checked /></label>
+          <label class="setting-row" for="optSlopSans"><span>Slop Sans cliche underlines (<a href="https://slopsans.context.dev/" target="_blank" rel="noopener">slopsans.context.dev</a>, needs font installed locally)</span><input type="checkbox" id="optSlopSans" onchange="document.body.classList.toggle('slop-sans', this.checked)" /></label>
           <label class="setting-row" for="optThinking"><span>Show thinking</span><input type="checkbox" id="optThinking" checked /></label>
           <label class="setting-row" for="optTemp"><span>Temperature</span><input type="number" id="optTemp" step="0.05" min="0" max="1.5" value="0.6" /></label>
           <label class="setting-row" for="optTopP"><span>Top P</span><input type="number" id="optTopP" step="0.05" min="0.1" max="1.0" value="1.0" /></label>

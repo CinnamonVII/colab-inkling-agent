@@ -50,6 +50,7 @@ from .memory import (
     memory_sync,
     memory_write,
 )
+from .slop_check import tool_check_slop
 from .proc_ssh import (
     tool_bg_logs,
     tool_bg_start,
@@ -639,6 +640,7 @@ TOOL_DISPATCH = {
     "audit_fetch_wp_plugin": tool_audit_fetch_wp_plugin,
     "audit_fetch_npm_package": tool_audit_fetch_npm_package,
     "audit_scan_code": tool_audit_scan_code,
+    "check_slop": tool_check_slop,
 }
 
 TOOL_SCHEMAS = [
@@ -1409,8 +1411,21 @@ TOOL_SCHEMAS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_slop",
+            "description": "Report English cliches/stock phrases in a draft (spans + density per 100 words), inspired by Slop Sans. Report only, never rewrites; not proof of AI authorship.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Draft text to check."}
+                },
+                "required": ["text"],
+            },
+        },
+    },
 ]
-
 
 _SSH_TOOL_NAMES = {"ssh_hosts", "ssh_exec", "ssh_read_file", "ssh_list_dir", "ssh_scp", "ssh_screenshot"}
 _DISCORD_TOOL_NAMES = {"discord_inspect", "discord_send"}
