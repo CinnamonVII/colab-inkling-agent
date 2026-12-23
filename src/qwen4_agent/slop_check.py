@@ -258,6 +258,50 @@ def slop_report(text: str) -> dict[str, Any]:
     }
 
 
+ECOGPT_HUMANIZER_SLOP_INSTRUCTION = (
+    "You are running as the EcoGPT humanizer model. After you answer, ALWAYS "
+    "run the `check_slop` tool on your final answer text to get its English "
+    "cliches, and include that check_slop report after the answer. Never skip "
+    "this post-answer check_slop step when the EcoGPT humanizer model is "
+    "detected. (The harness also runs check_slop automatically after your "
+    "answer as a backstop, so the report appears even if you forget.)"
+)
+
+
+def is_ecogpt_humanizer_model(*model_names: Any) -> bool:
+    """True if any model name/ref looks like the EcoGPT humanizer.
+
+    Matches case-insensitively, ignoring punctuation/spacing, when a name
+    contains ``ecogpt`` (e.g. ``ecogpt/humanizer-mini-27b-GGUF:IQ4_XS``,
+    ``Eco GPT``) or ``humanizer``. Pass both the served model id and the
+    configured ``model_ref``: the served id can be a generic alias while
+    the ref still names the humanizer.
+    """
+    for name in model_names:
+        if not name:
+            continue
+        normalized = re.sub(r"[^a-z0-9]+", "", str(name).lower())
+        if "ecogpt" in normalized or "humanizer" in normalized:
+            return True
+    return False
+
+
+def post_answer_slop_check(text: str, *model_names: Any) -> str | None:
+    """Formatted check_slop block to append after an answer, or None.
+
+    Returns None unless an EcoGPT humanizer model is detected in
+    ``model_names`` and ``text`` is non-empty.
+    """
+    if not text or not text.strip():
+        return None
+    if not is_ecogpt_humanizer_model(*model_names):
+        return None
+    return (
+        "[check_slop — EcoGPT humanizer post-answer cliche check]\n"
+        + tool_check_slop(text)
+    )
+
+
 def tool_check_slop(text: str) -> str:
     """Agent tool: report English cliches in a draft (spans + density)."""
     if not isinstance(text, str) or not text.strip():
@@ -278,4 +322,12 @@ def tool_check_slop(text: str) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["CLICHE_PHRASES", "find_cliches", "slop_report", "tool_check_slop"]
+__all__ = [
+    "CLICHE_PHRASES",
+    "ECOGPT_HUMANIZER_SLOP_INSTRUCTION",
+    "find_cliches",
+    "is_ecogpt_humanizer_model",
+    "post_answer_slop_check",
+    "slop_report",
+    "tool_check_slop",
+]

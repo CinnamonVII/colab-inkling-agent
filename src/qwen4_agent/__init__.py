@@ -26,12 +26,20 @@ from .memory import (
     save_session,
 )
 from .proc_ssh import BG_MANAGER
-from .slop_check import find_cliches, slop_report, tool_check_slop
+from .slop_check import (
+    ECOGPT_HUMANIZER_SLOP_INSTRUCTION,
+    find_cliches,
+    is_ecogpt_humanizer_model,
+    post_answer_slop_check,
+    slop_report,
+    tool_check_slop,
+)
 from .tools import TOOL_DISPATCH, TOOL_SCHEMAS, execute_tool_call
 
 __all__ = [
     "BG_MANAGER",
     "CodingHarness",
+    "ECOGPT_HUMANIZER_SLOP_INSTRUCTION",
     "DEFAULT_SYSTEM_PROMPT",
     "MCP_HUB",
     "TOOL_DISPATCH",
@@ -44,6 +52,8 @@ __all__ = [
     "detect_gpu_and_tier",
     "execute_tool_call",
     "find_cliches",
+    "is_ecogpt_humanizer_model",
+    "post_answer_slop_check",
     "launch_claude_code",
     "list_sessions",
     "load_memory_context",

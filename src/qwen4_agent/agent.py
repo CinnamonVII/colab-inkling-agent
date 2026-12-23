@@ -18,6 +18,7 @@ from .agent_stack import (
 from .feedback import pop_pending_visuals
 from .mcp_hub import MCP_HUB
 from .memory import MEMORY_CONFIG, load_memory_context
+from .slop_check import ECOGPT_HUMANIZER_SLOP_INSTRUCTION, is_ecogpt_humanizer_model, post_answer_slop_check
 from .telemetry import load_self_knowledge_context
 from .tools import TOOL_SCHEMAS, encode_image_data_url, execute_tool_call, get_active_tool_schemas, pop_pending_images
 from .world import load_world_context
@@ -27,13 +28,14 @@ DEFAULT_SYSTEM_PROMPT = (
     "Tools: read_file, edit_file (prefer for existing files), write_file, view_image, web_preview, render_blender_preview, ssh_screenshot, "
     "grep_search, glob_files, list_files, code_outline, code_references, code_diagnostics, run_bash, run_python, bg_*, todo_write, "
     "web_search, fetch_url, memory_* (including memory_profile_*, memory_fact_set, memory_journal_*), "
-    "world_status, discord_inspect, discord_send, jellyfin_query, ssh_*, read_skill/list_skills/sync_agent_stack, mcp_*, self_reflect, self_log_lesson.\n"
+    "world_status, discord_inspect, discord_send, jellyfin_query, ssh_*, read_skill/list_skills/sync_agent_stack, mcp_*, self_reflect, self_log_lesson, check_slop.\n"
     "Rules:\n"
     "1. Inspect before editing (`code_outline`/`read_file`/`grep_search`). Keep internal reasoning terse—call tools immediately instead of narrating plans or stopping mid-trace.\n"
     "2. After building UIs, charts, or Blender scenes, visually verify them with `web_preview`, `render_blender_preview`, or `view_image`.\n"
     "3. Keep continuity alive via `memory_profile_set`/`memory_fact_set`/`memory_journal_add`, check real bridges with `world_status`, and audit what works with `self_reflect`/`self_log_lesson`.\n"
     "4. Base every claim strictly on observed tool outputs.\n"
-    "5. Batch independent read-only calls (`read_file`, `grep_search`, `code_outline`) in parallel and verify code edits with diagnostics/tests."
+    "5. Batch independent read-only calls (`read_file`, `grep_search`, `code_outline`) in parallel and verify code edits with diagnostics/tests.\n"
+    "6. " + ECOGPT_HUMANIZER_SLOP_INSTRUCTION
 )
 
 _RAW_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -235,9 +237,27 @@ def stream_agent(
     turn_context: str = "",
     tool_schemas: list[dict[str, Any]] | None = None,
     verify_before_finish: Callable[[], str | None] | None = None,
+    auto_slop_check: bool | None = None,
 ) -> Iterator[str]:
-    """Run a streaming OpenAI tool-calling loop, yielding strictly monotonic cumulative text."""
+    """Run a streaming OpenAI tool-calling loop, yielding strictly monotonic cumulative text.
+
+    ``auto_slop_check``: when True, run ``check_slop`` on the final answer
+    and append its report after the answer. When None (default), this
+    happens automatically iff ``model_name`` is the EcoGPT humanizer
+    (contains ``ecogpt``/``humanizer``). Pass False to opt out.
+    """
     maybe_sync_agent_stack()
+    slop_check_enabled = (
+        is_ecogpt_humanizer_model(model_name) if auto_slop_check is None else bool(auto_slop_check)
+    )
+
+    def _slop_suffix(answer_text: str) -> str:
+        if not slop_check_enabled:
+            return ""
+        # Reuse the detector's formatting; model_name already matched, or
+        # the caller explicitly enabled it, so pass a matching marker.
+        block = post_answer_slop_check(answer_text, model_name, "ecogpt/humanizer")
+        return f"\n\n{block}" if block else ""
 
     full_system_prompt = (
         stable_system_prompt
@@ -438,9 +458,11 @@ def stream_agent(
                         continue
                 if finish_reason == "length":
                     trunc_note = f"\n\n[Truncated at max_tokens={int(max_tokens)}: increase Max Tokens in Settings if the answer was cut short.]"
-                    yield (transcript_prefix or "(truncated before output)") + trunc_note
+                    yield (transcript_prefix or "(truncated before output)") + trunc_note + _slop_suffix(answer_buf)
                 elif not transcript_prefix:
                     yield "(no text returned)"
+                elif slop_check_enabled and answer_buf.strip():
+                    yield transcript_prefix.rstrip("\n") + _slop_suffix(answer_buf)
                 return
 
             assistant_msg = {
@@ -558,6 +580,9 @@ def stream_agent(
                 yield transcript_prefix + step_text
         if final_step_first_t is not None:
             model_gen_s += max(1e-6, time.perf_counter() - final_step_first_t)
+        if slop_check_enabled and answer_buf.strip():
+            final_text = _render_step_text(thinking_buf, answer_buf, show_thinking)
+            yield transcript_prefix + final_text + _slop_suffix(answer_buf)
     finally:
         _update_stats(None)
 
@@ -637,6 +662,14 @@ class ToolAgent:
         ):
             if merged.get(kwarg) is None and self.config.get(config_key) is not None:
                 merged[kwarg] = self.config[config_key]
+        if merged.get("auto_slop_check") is None:
+            # Served id can be a generic alias; the configured ref names
+            # the EcoGPT humanizer, so detect from both.
+            merged["auto_slop_check"] = is_ecogpt_humanizer_model(
+                self.model_name,
+                self.config.get("model_ref"),
+                self.config.get("fallback_model_ref"),
+            )
         if merged.get("stats_out") is None:
             merged["stats_out"] = self.last_stats
         if merged.get("stable_system_prompt") is None:

@@ -36,6 +36,7 @@ from .audit import (
 )
 from .code_intel import tool_code_diagnostics
 from .mcp_hub import tool_mcp_list_servers
+from .slop_check import ECOGPT_HUMANIZER_SLOP_INSTRUCTION, is_ecogpt_humanizer_model
 from .memory import (
     list_sessions,
     load_session,
@@ -196,9 +197,22 @@ class CodingHarness:
 
         return execute_tool_call(fn_name, raw_args)
 
+    def _is_ecogpt_humanizer(self) -> bool:
+        config = getattr(self.agent, "config", {}) or {}
+        return is_ecogpt_humanizer_model(
+            getattr(self.agent, "model_name", ""),
+            config.get("model_ref"),
+            config.get("fallback_model_ref"),
+        )
+
     def _build_static_system_context(self) -> str:
         """Stable workspace + AGENTS.md prefix (kept invariant across turns for KV-cache hits)."""
         sections: list[str] = [f"[WORKSPACE]\nWorking directory: `{self.workdir}`"]
+        if self._is_ecogpt_humanizer():
+            sections.append(
+                "[ECOGPT HUMANIZER — MANDATORY POST-ANSWER SLOP CHECK]\n"
+                + ECOGPT_HUMANIZER_SLOP_INSTRUCTION
+            )
         proj_docs = load_project_instructions(self.workdir)
         if proj_docs:
             sections.append(proj_docs)
@@ -207,6 +221,12 @@ class CodingHarness:
     def _build_turn_state_context(self, extra_turn_context: str = "") -> str:
         """Mutable per-turn state (mode, todos, follow-up hints) appended to the latest user turn."""
         sections: list[str] = [f"[HARNESS MODE]\nMode: `{self.mode}`"]
+        if self._is_ecogpt_humanizer():
+            sections.append(
+                "[REMINDER — ECOGPT HUMANIZER]\n"
+                "After you answer, ALWAYS run `check_slop` on your final answer "
+                "text to get its cliches and include that report after the answer."
+            )
         if self.mode == "plan":
             sections.append("Mode is `plan` (read-only). Mutating tools are disabled; produce a concrete plan.")
         elif self.mode == "audit":
