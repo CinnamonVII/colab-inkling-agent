@@ -119,7 +119,7 @@ def run_all(
     launch_web_ui: bool = True,
     launch_cli: bool = False,
     cli_harness: str = "claude",
-    share: bool = True,
+    share: bool = False,
     repo_dir: str | Path | None = None,
     branch: str = "main",
     github_token: str | None = None,
@@ -181,7 +181,17 @@ def main() -> None:
     parser.add_argument("--context-len", type=int, default=0)
     parser.add_argument("--no-smoke-test", action="store_true")
     parser.add_argument("--no-ui", action="store_true")
-    parser.add_argument("--no-share", action="store_true")
+    share_group = parser.add_mutually_exclusive_group()
+    share_group.add_argument(
+        "--share",
+        action="store_true",
+        help="Opt in to exposing the Web Workbench via a public HTTPS tunnel (Colab uses an inline iframe by default).",
+    )
+    share_group.add_argument(
+        "--no-share",
+        action="store_true",
+        help="Keep public tunnel disabled (default; retained for compatibility).",
+    )
     args = parser.parse_args()
 
     run_all(
@@ -193,7 +203,7 @@ def main() -> None:
         context_len_override=args.context_len,
         run_smoke_test=not args.no_smoke_test,
         launch_web_ui=not args.no_ui,
-        share=not args.no_share,
+        share=bool(args.share and not args.no_share),
     )
 
 

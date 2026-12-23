@@ -1534,12 +1534,12 @@ def _normalize_proxy_url(raw: Any) -> str | None:
 def launch_ui(
     agent: ToolAgent,
     harness: CodingHarness | None = None,
-    share: bool = True,
+    share: bool = False,
     debug: bool = False,
     port: int = 7860,
     block: bool = True,
 ) -> dict[str, Any]:
-    """Launch the custom Fast/SSE Web Workbench UI and expose it on Colab or localhost."""
+    """Launch the Web Workbench UI (Colab inline iframe by default; opt in to public tunnel with share=True)."""
     stop_ui()
     in_colab = "google.colab" in sys.modules
     bind_host = "0.0.0.0" if in_colab else "127.0.0.1"
@@ -1624,7 +1624,12 @@ def launch_ui(
         provider_note = f" ({tunnel_provider})" if share and tunnel_provider else ""
         print(f"\nOpen Workbench (Public HTTPS): {public_url}{provider_note}")
     if colab_proxy_url:
-        note = " (note: new tabs may be blocked by browser storage partitioning)" if public_url else ""
+        if public_url:
+            note = " (note: new tabs may be blocked by browser storage partitioning)"
+        elif not share:
+            note = " (optional; new tabs may be blocked by browser cookies)"
+        else:
+            note = ""
         print(f"Open Workbench (Colab Proxy) : {colab_proxy_url}{note}")
     if not public_url and in_colab:
         try:
@@ -1633,11 +1638,20 @@ def launch_ui(
             if hasattr(output, "serve_kernel_port_as_iframe"):
                 output.serve_kernel_port_as_iframe(listen_port, width="100%", height="780")
                 iframe_shown = True
-                print("\nPublic tunnels unreachable; embedded Workbench inline via Colab iframe below.")
+                if share:
+                    print("\nPublic tunnels unreachable; embedded Workbench inline via Colab iframe below.")
+                else:
+                    print("\nEmbedded Workbench inline via Colab iframe below (public tunnel disabled; set share=True to opt in).")
         except Exception as exc:
-            print(f"Warning: Colab iframe fallback failed: {exc}")
+            label = "fallback " if share else ""
+            print(f"Warning: Colab iframe {label}failed: {exc}")
     if not public_url and not colab_proxy_url and not iframe_shown:
-        print("\nWarning: public tunnel unreachable; only local loopback URL is active.")
+        if share:
+            print("\nWarning: public tunnel unreachable; only local loopback URL is active.")
+        elif in_colab:
+            print("\nWarning: Colab iframe and proxy unavailable; only local loopback URL is active. Set share=True to opt in to a public tunnel.")
+        else:
+            print("\nPublic tunnel disabled (share=False); serving on local loopback only.")
     local_label = "Local Server (Colab VM only)" if in_colab else "Local Server                 "
     print(f"{local_label}: {local_url}")
     api_url = (agent.config or {}).get("api_base_url")
@@ -1653,6 +1667,8 @@ def launch_ui(
                 links.append(
                     f'<a href="{public_url}" target="_blank" rel="noopener noreferrer">Public HTTPS ({public_url})</a>'
                 )
+            elif iframe_shown:
+                links.append("<span>Colab iframe (inline below)</span>")
             if colab_proxy_url:
                 label = "Colab Proxy (fallback)" if public_url else "Colab Proxy (new tab — may be blocked by browser cookies)"
                 links.append(

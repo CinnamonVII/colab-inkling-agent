@@ -32,7 +32,7 @@ All tiers use Unsloth dynamic v3.1 GGUFs: built-in MTP draft head (~1.2-1.4x fas
 Two terminal front-ends share the same local Qwen server:
 
 - **Claude Code CLI (default):** `qwen4` / `qwen4-claude` launch Anthropic's real `claude` CLI against the local model. Everything is wired automatically: Node.js + `@anthropic-ai/claude-code` install if missing, a local LiteLLM proxy exposes the Anthropic Messages API (`/v1/messages`) in front of the tier's OpenAI-compatible server, and `ANTHROPIC_BASE_URL` / auth token / model aliases / context window are exported for the session. No manual `export`s or proxy setup. `qwen4-claude --prepare` wires it and tells you to run `claude` yourself; `--permission-mode`, `--proxy-port`, `-p` and `--claude-arg` are forwarded.
-- **Custom harness (kept, used by the Web UI):** `qwen4 --harness custom` runs the built-in lean harness, designed to keep prompt overhead low inside Qwen 4's context window. It also drives the **Web Workbench UI** (`ui.py` over SSE + `cloudflared`/Colab proxy).
+- **Custom harness (kept, used by the Web UI):** `qwen4 --harness custom` runs the built-in lean harness, designed to keep prompt overhead low inside Qwen 4's context window. It also drives the **Web Workbench UI** (`ui.py` over SSE; Colab inline iframe via `serve_kernel_port_as_iframe` by default, public tunnel opt-in only via `PUBLIC_TUNNEL=True` / `share=True` / `--share`).
 
 Custom-harness features:
 
@@ -69,6 +69,8 @@ Open [`colab_launcher.ipynb`](colab_launcher.ipynb) (or paste this into any sing
 from qwen4_agent import run_all
 agent = run_all()
 ```
+
+By default in Colab, the Web Workbench opens inline via `google.colab.output.serve_kernel_port_as_iframe` with no public tunnel started. Public HTTPS tunnels (`cloudflared` → Pinggy → `localhost.run`) are opt-in only: enable `PUBLIC_TUNNEL` in the notebook form, pass `share=True` to `run_all()` / `launch_ui()`, or pass `--share` to `python -m qwen4_agent.bootstrap` (when opted in, Colab iframe remains the fallback if all tunnels fail).
 
 ## Slop check
 

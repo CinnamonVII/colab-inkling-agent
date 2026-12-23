@@ -259,7 +259,11 @@ class TestLauncherNotebook(unittest.TestCase):
         nb = json.loads(nb_path.read_text(encoding="utf-8"))
         code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
         self.assertEqual(len(code_cells), 1)
-        ast.parse("".join(code_cells[0]["source"]))
+        src = "".join(code_cells[0]["source"])
+        ast.parse(src)
+        self.assertIn("PUBLIC_TUNNEL = False", src)
+        self.assertIn("share=PUBLIC_TUNNEL", src)
+        self.assertNotIn("share=True", src)
 
 
 class TestGitHubMemory(unittest.TestCase):
@@ -1837,6 +1841,93 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
 
         html = (REPO_ROOT / "src" / "qwen4_agent" / "web_ui.html").read_text(encoding="utf-8")
         self.assertIn("if (!res.ok)", html)
+
+    def test_launch_ui_defaults_to_colab_iframe_and_no_public_tunnel(self):
+        import io
+        from contextlib import redirect_stdout
+        from qwen4_agent.memory import clear_secret_cache
+        from qwen4_agent.ui import launch_ui, stop_ui
+
+        fake_output = types.SimpleNamespace(
+            eval_js=MagicMock(return_value="https://mock-proxy.prod.r.colab.dev"),
+            serve_kernel_port_as_iframe=MagicMock(),
+        )
+        fake_colab = types.ModuleType("google.colab")
+        fake_colab.output = fake_output
+        fake_google = types.ModuleType("google")
+        fake_google.colab = fake_colab
+
+        cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+        agent = ToolAgent(cfg, "qwen4-35b", client=MagicMock())
+        harness = CodingHarness(agent=agent, mode="auto")
+        harness.auto_save_sessions = False
+
+        clear_secret_cache()
+        try:
+            # Default in Colab: inline iframe, public tunnel helper never called.
+            buf_colab = io.StringIO()
+            with patch.dict(sys.modules, {"google": fake_google, "google.colab": fake_colab}), \
+                 patch("qwen4_agent.ui._start_public_tunnel") as mock_tunnel, \
+                 redirect_stdout(buf_colab):
+                info = launch_ui(agent, harness=harness, port=0, block=False)
+                mock_tunnel.assert_not_called()
+                self.assertIsNone(info["public_url"])
+                self.assertIsNone(info["tunnel_provider"])
+                self.assertTrue(info["iframe_shown"])
+                self.assertEqual(info["colab_proxy_url"], "https://mock-proxy.prod.r.colab.dev/")
+                fake_output.serve_kernel_port_as_iframe.assert_called_once_with(
+                    info["port"], width="100%", height="780"
+                )
+            out_colab = buf_colab.getvalue()
+            self.assertIn("inline via Colab iframe", out_colab)
+            self.assertNotIn("Public tunnels unreachable", out_colab)
+        finally:
+            stop_ui()
+            clear_secret_cache()
+
+        # Default outside Colab: no public tunnel, local loopback only.
+        buf_local = io.StringIO()
+        try:
+            with patch.dict(sys.modules, {"google.colab": None}), \
+                 patch("qwen4_agent.ui._start_public_tunnel") as mock_tunnel, \
+                 redirect_stdout(buf_local):
+                # Remove google.colab key completely so "google.colab" in sys.modules is False.
+                sys.modules.pop("google.colab", None)
+                info_local = launch_ui(agent, harness=harness, port=0, block=False)
+                mock_tunnel.assert_not_called()
+                self.assertIsNone(info_local["public_url"])
+                self.assertFalse(info_local["iframe_shown"])
+            self.assertIn("Public tunnel disabled", buf_local.getvalue())
+        finally:
+            stop_ui()
+
+    def test_bootstrap_share_defaults_false_and_cli_opt_in(self):
+        import inspect
+        from qwen4_agent import bootstrap
+
+        self.assertIs(inspect.signature(bootstrap.run_all).parameters["share"].default, False)
+
+        fake_agent = MagicMock()
+        fake_agent.harness = MagicMock()
+        with patch.object(bootstrap, "bootstrap_setup", return_value=fake_agent), \
+             patch.object(bootstrap, "launch_ui") as mock_launch_ui:
+            bootstrap.run_all()
+            mock_launch_ui.assert_called_once_with(fake_agent, harness=fake_agent.harness, share=False, debug=False)
+
+        with patch.object(bootstrap, "run_all") as mock_run_all, \
+             patch.object(sys, "argv", ["qwen4-bootstrap"]):
+            bootstrap.main()
+            self.assertFalse(mock_run_all.call_args.kwargs["share"])
+
+        with patch.object(bootstrap, "run_all") as mock_run_all, \
+             patch.object(sys, "argv", ["qwen4-bootstrap", "--share"]):
+            bootstrap.main()
+            self.assertTrue(mock_run_all.call_args.kwargs["share"])
+
+        with patch.object(bootstrap, "run_all") as mock_run_all, \
+             patch.object(sys, "argv", ["qwen4-bootstrap", "--no-share"]):
+            bootstrap.main()
+            self.assertFalse(mock_run_all.call_args.kwargs["share"])
 
     def test_living_continuity_private_store_profile_facts_journal(self):
         from qwen4_agent.memory import (
