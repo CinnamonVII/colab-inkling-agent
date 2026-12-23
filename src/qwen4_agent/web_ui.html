@@ -1576,6 +1576,9 @@
           signal: activeController.signal,
           body: JSON.stringify(buildChatRequestPayload(msg, imagesToSend)),
         });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}${res.statusText ? " " + res.statusText : ""}`);
+        }
 
         const reader = res.body.getReader();
         const decoder = new TextDecoder();

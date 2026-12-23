@@ -1388,6 +1388,209 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
             stop_ui()
             clear_secret_cache()
 
+    def test_workbench_health_endpoint_204_headers_and_500_guard(self):
+        import requests
+        from qwen4_agent.ui import create_web_server
+
+        cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+        agent = ToolAgent(cfg, "qwen4-35b", client=MagicMock())
+        harness = CodingHarness(agent=agent, mode="auto")
+        harness.auto_save_sessions = False
+        srv = create_web_server(agent=agent, harness=harness, host="127.0.0.1", port=0, quiet=True)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{port}"
+        try:
+            for path in ("/api/health", "/api/health/", "/healthz"):
+                r = requests.get(f"{base}{path}", timeout=2)
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(r.json(), {"ok": True, "service": "qwen4-workbench"})
+
+            # RFC 9110: 204 responses must not include Content-Length or Content-Type
+            for method, path in (("OPTIONS", "/api/status"), ("GET", "/favicon.ico")):
+                r = requests.request(method, f"{base}{path}", timeout=2)
+                self.assertEqual(r.status_code, 204)
+                self.assertNotIn("Content-Length", r.headers)
+                self.assertNotIn("Content-Type", r.headers)
+
+            # Handler exceptions return JSON 500 rather than dropping socket
+            with patch("qwen4_agent.ui.build_status_payload", side_effect=RuntimeError("boom")):
+                r = requests.get(f"{base}/api/status", timeout=2)
+                self.assertEqual(r.status_code, 500)
+                self.assertIn("boom", r.json()["error"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_verify_url_reachable_strict_json_404_fallback_and_dead_proc(self):
+        from qwen4_agent.ui import _is_dns_error, _verify_url_reachable
+
+        self.assertTrue(_is_dns_error("ConnectionError: Failed to resolve ([Errno -2] Name or service not known)"))
+        self.assertFalse(_is_dns_error("HTTP 530 (text/html)"))
+
+        # Dead process aborts immediately with reason
+        dead_proc = MagicMock(returncode=255)
+        dead_proc.poll.return_value = 255
+        reasons: list[str] = []
+        with patch("qwen4_agent.ui.requests.get") as mget:
+            self.assertFalse(_verify_url_reachable("https://dead.lhr.life", timeout_s=5.0, proc=dead_proc, reason_out=reasons))
+        mget.assert_not_called()
+        self.assertIn("exited with code 255", reasons[0])
+
+        # Invalid JSON body rejected; 404 on /api/health falls back to /api/status; Pinggy header sent
+        bad_json = MagicMock(status_code=200, headers={"Content-Type": "application/json"}, text="not-json")
+        not_found = MagicMock(status_code=404, headers={"Content-Type": "application/json"}, text="{}")
+        ok_status = MagicMock(status_code=200, headers={"Content-Type": "application/json"}, text='{"mode":"auto"}')
+        with patch("qwen4_agent.ui.requests.get", side_effect=[bad_json, not_found, ok_status]) as mget:
+            self.assertTrue(_verify_url_reachable("https://ok.a.free.pinggy.link", timeout_s=5.0))
+        called_urls = [c.args[0] for c in mget.call_args_list]
+        self.assertEqual(
+            called_urls,
+            [
+                "https://ok.a.free.pinggy.link/api/health",
+                "https://ok.a.free.pinggy.link/api/health",
+                "https://ok.a.free.pinggy.link/api/status",
+            ],
+        )
+        self.assertEqual(mget.call_args_list[0].kwargs["headers"]["X-Pinggy-No-Screen"], "1")
+
+    def test_cloudflared_flags_wait_registered_and_retry(self):
+        import io
+        from qwen4_agent.ui import _start_cloudflared_tunnel
+
+        cmds: list[list[str]] = []
+
+        def _fake_popen(cmd, **kwargs):
+            cmds.append(cmd)
+            p = MagicMock()
+            if len(cmds) == 1:
+                p.stdout = io.StringIO("ERR failed to connect\n")
+                p.poll.return_value = 1
+                p.returncode = 1
+            else:
+                p.stdout = io.StringIO(
+                    "INF Your quick Tunnel has been created! https://good-test.trycloudflare.com\n"
+                    "INF Registered tunnel connection connIndex=0 protocol=http2\n"
+                )
+                p.poll.return_value = None
+                p.returncode = None
+            return p
+
+        with patch("qwen4_agent.ui._ensure_cloudflared_binary", return_value="/usr/local/bin/cloudflared"), \
+             patch("qwen4_agent.ui.subprocess.Popen", side_effect=_fake_popen), \
+             patch("qwen4_agent.ui._wait_for_public_dns", return_value=True) as mdns:
+            proc, url = _start_cloudflared_tunnel(7860, timeout_s=2.0, register_grace_s=2.0, attempts=2)
+
+        self.assertIsNotNone(proc)
+        self.assertEqual(url, "https://good-test.trycloudflare.com")
+        self.assertEqual(len(cmds), 2)
+        self.assertIn("--config", cmds[1])
+        self.assertIn("/dev/null", cmds[1])
+        self.assertIn("--edge-ip-version", cmds[1])
+        self.assertIn("4", cmds[1])
+        self.assertIn("--protocol", cmds[1])
+        self.assertIn("http2", cmds[1])
+        mdns.assert_called_once_with("good-test.trycloudflare.com", timeout_s=8.0)
+
+    def test_localhost_run_ansi_port_443_fallback_and_pinggy_domains(self):
+        import io
+        from qwen4_agent.ui import (
+            _extract_localhost_run_url,
+            _extract_pinggy_url,
+            _start_localhost_run_tunnel,
+        )
+
+        self.assertEqual(
+            _extract_localhost_run_url("\x1b[32mabc123.lhr.life tunneled, https://abc123.lhr.life\x1b[0m"),
+            "https://abc123.lhr.life",
+        )
+        self.assertEqual(
+            _extract_localhost_run_url("xyz.lhr.rocks tunneled https://xyz.lhr.rocks"),
+            "https://xyz.lhr.rocks",
+        )
+        self.assertEqual(
+            _extract_pinggy_url("\x1b[33mhttps://foo-123.a.free.pinggy.link\x1b[0m"),
+            "https://foo-123.a.free.pinggy.link",
+        )
+        self.assertEqual(_extract_pinggy_url("https://bar.free.pinggy.link"), "https://bar.free.pinggy.link")
+        self.assertIsNone(_extract_pinggy_url("https://pinggy.io/docs"))
+
+        cmds: list[list[str]] = []
+
+        def _fake_popen(cmd, **kwargs):
+            cmds.append(cmd)
+            p = MagicMock()
+            if "-p" not in cmd:
+                p.stdout = io.StringIO("ssh: connect to host localhost.run port 22: Connection timed out\n")
+                p.poll.return_value = 255
+            else:
+                p.stdout = io.StringIO("abc999.lhr.life tunneled with tls termination, https://abc999.lhr.life\n")
+                p.poll.return_value = None
+            return p
+
+        with patch("qwen4_agent.ui.shutil.which", return_value="/usr/bin/ssh"), \
+             patch("qwen4_agent.ui.subprocess.Popen", side_effect=_fake_popen), \
+             patch("qwen4_agent.ui._verify_url_reachable", return_value=True):
+            proc, url = _start_localhost_run_tunnel(7860, timeout_s=2.0)
+
+        self.assertIsNotNone(proc)
+        self.assertEqual(url, "https://abc999.lhr.life")
+        self.assertEqual(len(cmds), 2)
+        self.assertIn("-F", cmds[0])
+        self.assertIn("/dev/null", cmds[0])
+        self.assertIn("ExitOnForwardFailure=yes", cmds[0])
+        self.assertIn("443", cmds[1])
+
+    def test_launch_ui_colab_iframe_fallback_port_bind_and_proxy_norm(self):
+        import socket
+        from qwen4_agent.memory import clear_secret_cache
+        from qwen4_agent.ui import _find_free_port, _get_active_web, _normalize_proxy_url, launch_ui, stop_ui
+
+        self.assertEqual(_find_free_port(0), 0)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as occupied:
+            occupied.bind(("127.0.0.1", 0))
+            occupied.listen(1)
+            busy_port = occupied.getsockname()[1]
+            chosen = _find_free_port(busy_port, host="127.0.0.1")
+            self.assertNotEqual(chosen, busy_port)
+
+        self.assertEqual(_normalize_proxy_url(" https://abc.prod.r.colab.dev "), "https://abc.prod.r.colab.dev/")
+        self.assertIsNone(_normalize_proxy_url("not-a-url"))
+        self.assertIs(_get_active_web(), _get_active_web())
+
+        fake_output = types.SimpleNamespace(
+            eval_js=MagicMock(return_value="https://mock-proxy.prod.r.colab.dev"),
+            serve_kernel_port_as_iframe=MagicMock(),
+        )
+        fake_colab = types.ModuleType("google.colab")
+        fake_colab.output = fake_output
+        fake_google = types.ModuleType("google")
+        fake_google.colab = fake_colab
+
+        cfg = {"tier": "L4_24GB", "backend": "llama", "api_base_url": "http://127.0.0.1:8000/v1", "context_len": 32768, "default_temp": 0.6, "default_top_p": 1.0}
+        agent = ToolAgent(cfg, "qwen4-35b", client=MagicMock())
+        harness = CodingHarness(agent=agent, mode="auto")
+        harness.auto_save_sessions = False
+
+        clear_secret_cache()
+        try:
+            with patch.dict(sys.modules, {"google": fake_google, "google.colab": fake_colab}), \
+                 patch("qwen4_agent.ui._start_public_tunnel", return_value=(None, None)):
+                info = launch_ui(agent, harness=harness, share=True, port=0, block=False)
+                self.assertIsNone(info["public_url"])
+                self.assertTrue(info["iframe_shown"])
+                self.assertEqual(info["colab_proxy_url"], "https://mock-proxy.prod.r.colab.dev/")
+                fake_output.serve_kernel_port_as_iframe.assert_called_once_with(
+                    info["port"], width="100%", height="780"
+                )
+        finally:
+            stop_ui()
+            clear_secret_cache()
+
+        html = (REPO_ROOT / "src" / "qwen4_agent" / "web_ui.html").read_text(encoding="utf-8")
+        self.assertIn("if (!res.ok)", html)
+
     def test_living_continuity_private_store_profile_facts_journal(self):
         from qwen4_agent.memory import (
             MEMORY_CONFIG,

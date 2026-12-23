@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import queue
 import re
 import select
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -32,7 +34,23 @@ from .tools import get_session_todos
 from .world import get_world_readiness
 
 _HTML_PATH = Path(__file__).with_name("web_ui.html")
-_ACTIVE_WEB: dict[str, Any] = {"server": None, "thread": None, "tunnel": None, "cleanup": []}
+
+
+def _get_active_web() -> dict[str, Any]:
+    """Persist active server/tunnel handles across Colab cell module reloads."""
+    state = getattr(sys, "_qwen4_active_web", None)
+    if not isinstance(state, dict):
+        state = {"server": None, "thread": None, "tunnel": None, "cleanup": []}
+        setattr(sys, "_qwen4_active_web", state)
+    return state
+
+
+_ACTIVE_WEB: dict[str, Any] = _get_active_web()
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_RE.sub("", text)
 
 
 def _list_skill_names() -> list[str]:
@@ -76,6 +94,7 @@ def build_status_payload(harness: CodingHarness) -> dict[str, Any]:
 class _ReusableHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         _, exc, _ = sys.exc_info()
@@ -151,12 +170,15 @@ def create_web_server(
             return json.loads(raw.decode("utf-8"))
 
         def _send_headers_common(self, status: int, content_type: str, content_len: int) -> None:
-            self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(content_len))
+            status_code = int(status)
+            self.send_response(status_code)
+            no_body = status_code in (HTTPStatus.NO_CONTENT, HTTPStatus.NOT_MODIFIED) or 100 <= status_code < 200
+            if not no_body:
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(content_len))
             self.send_header("Cache-Control", "no-store")
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Pinggy-No-Screen")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, HEAD, OPTIONS")
             self.send_header("Connection", "close")
             self.end_headers()
@@ -164,8 +186,10 @@ def create_web_server(
 
         def _send_bytes(self, status: int, content_type: str, body: bytes, head_only: bool = False) -> None:
             try:
-                self._send_headers_common(status, content_type, len(body))
-                if not head_only and body:
+                status_code = int(status)
+                no_body = status_code in (HTTPStatus.NO_CONTENT, HTTPStatus.NOT_MODIFIED) or 100 <= status_code < 200
+                self._send_headers_common(status_code, content_type, len(body))
+                if not head_only and not no_body and body:
                     self.wfile.write(body)
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
@@ -189,30 +213,52 @@ def create_web_server(
             self._serve_get(head_only=False)
 
         def _serve_get(self, head_only: bool = False) -> None:
-            path = urlparse(self.path).path
-            if path == "/" or path == "/index.html":
-                self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes, head_only=head_only)
-            elif path == "/api/status":
-                self._send_json(HTTPStatus.OK, _current_status(), head_only=head_only)
-            elif path.startswith("/api/artifact/"):
-                aid = path.split("/api/artifact/", 1)[1].strip("/")
-                art = get_visual_artifact(aid)
-                if art is None:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown artifact: {aid}"}, head_only=head_only)
+            try:
+                raw_path = urlparse(self.path).path or "/"
+                path = re.sub(r"/+", "/", raw_path)
+                if path != "/" and path.endswith("/"):
+                    path = path.rstrip("/")
+                if path == "/" or path == "/index.html":
+                    self._send_bytes(HTTPStatus.OK, "text/html; charset=utf-8", html_bytes, head_only=head_only)
+                elif path in ("/api/health", "/healthz"):
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"ok": True, "service": "qwen4-workbench"},
+                        head_only=head_only,
+                    )
+                elif path == "/api/status":
+                    self._send_json(HTTPStatus.OK, _current_status(), head_only=head_only)
+                elif path.startswith("/api/artifact/"):
+                    aid = path.split("/api/artifact/", 1)[1].strip("/")
+                    art = get_visual_artifact(aid)
+                    if art is None:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown artifact: {aid}"}, head_only=head_only)
+                    else:
+                        self._send_bytes(HTTPStatus.OK, art["mime"], art["bytes"], head_only=head_only)
+                elif path == "/favicon.ico":
+                    self._send_bytes(HTTPStatus.NO_CONTENT, "image/x-icon", b"", head_only=True)
                 else:
-                    self._send_bytes(HTTPStatus.OK, art["mime"], art["bytes"], head_only=head_only)
-            elif path == "/favicon.ico":
-                self._send_bytes(HTTPStatus.NO_CONTENT, "image/x-icon", b"", head_only=True)
-            else:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"}, head_only=head_only)
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown path: {path}"}, head_only=head_only)
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}, head_only=head_only)
 
         def do_POST(self) -> None:
-            path = urlparse(self.path).path
+            raw_path = urlparse(self.path).path or "/"
+            path = re.sub(r"/+", "/", raw_path)
+            if path != "/" and path.endswith("/"):
+                path = path.rstrip("/")
             try:
                 req = self._read_json()
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid JSON: {exc}"})
                 return
+
+            try:
+                self._dispatch_post(path, req)
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def _dispatch_post(self, path: str, req: dict[str, Any]) -> None:
 
             if path == "/api/command":
                 cmd = str(req.get("command", ""))
@@ -509,119 +555,283 @@ def create_web_server(
     return server
 
 
-def _find_free_port(preferred: int = 7860) -> int:
+def _find_free_port(preferred: int = 7860, host: str = "127.0.0.1") -> int:
+    if preferred <= 0:
+        return 0
     for port in range(preferred, preferred + 20):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if s.connect_ex(("127.0.0.1", port)) != 0:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                s.bind((host, port))
                 return port
-    return preferred
+            except OSError:
+                continue
+    return 0
 
 
-def _start_cloudflared_tunnel(port: int, timeout_s: float = 25.0) -> tuple[subprocess.Popen | None, str | None]:
-    """Start a public HTTPS quick tunnel via cloudflared (--protocol http2 for Colab reliability)."""
-    bin_path = shutil.which("cloudflared") or str(Path.home() / ".local" / "bin" / "cloudflared")
-    if not Path(bin_path).exists():
+def _terminate_proc(proc: subprocess.Popen | None, timeout_s: float = 3.0) -> None:
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1.0)
+    except Exception:
+        pass
+
+
+def _cloudflared_download_url() -> str:
+    machine = platform.machine().lower()
+    if machine in ("aarch64", "arm64"):
+        asset = "cloudflared-linux-arm64"
+    else:
+        asset = "cloudflared-linux-amd64"
+    return f"https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}"
+
+
+def _ensure_cloudflared_binary() -> str | None:
+    bin_path = shutil.which("cloudflared")
+    if bin_path and os.access(bin_path, os.X_OK):
+        return bin_path
+    local_bin = Path.home() / ".local" / "bin" / "cloudflared"
+    if local_bin.exists() and os.access(local_bin, os.X_OK) and local_bin.stat().st_size > 1_000_000:
+        return str(local_bin)
+    try:
+        local_bin.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = local_bin.with_suffix(".tmp")
+        url = _cloudflared_download_url()
+        print("Installing cloudflared for public HTTPS access...")
+        subprocess.run(["curl", "-fsSL", url, "-o", str(tmp_path)], check=True, timeout=60)
+        os.chmod(tmp_path, 0o755)
+        os.replace(tmp_path, local_bin)
+        return str(local_bin)
+    except Exception as exc:
+        print(f"Warning: could not download cloudflared ({exc}).")
         try:
-            Path(bin_path).parent.mkdir(parents=True, exist_ok=True)
-            url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-            print("Installing cloudflared for public HTTPS access...")
-            subprocess.run(["curl", "-fsSL", url, "-o", bin_path], check=True, timeout=45)
-            os.chmod(bin_path, 0o755)
-        except Exception as exc:
-            print(f"Warning: could not download cloudflared ({exc}).")
-            return None, None
+            tmp_path = local_bin.with_suffix(".tmp")
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        return None
 
-    proc = subprocess.Popen(
-        [
-            bin_path,
-            "tunnel",
-            "--protocol",
-            "http2",
-            "--url",
-            f"http://127.0.0.1:{port}",
-            "--no-autoupdate",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
 
-    found_url: list[str] = []
-    found_ev = threading.Event()
-    recent_lines: list[str] = []
-    url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com")
-
-    def _reader() -> None:
+def _wait_for_public_dns(hostname: str, timeout_s: float = 8.0) -> bool:
+    """Poll Cloudflare DoH before OS DNS lookup to avoid caching a premature NXDOMAIN."""
+    if not hostname:
+        return False
+    deadline = time.perf_counter() + timeout_s
+    doh_url = f"https://1.1.1.1/dns-query?name={hostname}&type=A"
+    while time.perf_counter() < deadline:
         try:
-            if not proc.stdout:
-                return
-            for line in proc.stdout:
-                clean = line.rstrip()
-                if len(recent_lines) < 40:
-                    recent_lines.append(clean)
-                if not found_ev.is_set():
-                    m = url_re.search(clean)
-                    if m:
-                        found_url.append(m.group(0))
-                        found_ev.set()
-        finally:
-            found_ev.set()
+            req = urllib.request.Request(doh_url, headers={"Accept": "application/dns-json"})
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if data.get("Status") == 0 and data.get("Answer"):
+                return True
+        except Exception:
+            return False
+        time.sleep(0.8)
+    return False
 
-    threading.Thread(target=_reader, daemon=True).start()
-    found_ev.wait(timeout=timeout_s)
-    if found_url:
-        return proc, found_url[0]
-    if recent_lines:
-        print("Cloudflared tunnel did not return URL. Last output:\n" + "\n".join(recent_lines[-8:]))
-    if proc.poll() is None:
-        proc.terminate()
+
+def _start_cloudflared_tunnel(
+    port: int,
+    timeout_s: float = 25.0,
+    register_grace_s: float = 12.0,
+    attempts: int = 2,
+) -> tuple[subprocess.Popen | None, str | None]:
+    """Start a public HTTPS quick tunnel via cloudflared (IPv4 + HTTP/2 for Colab reliability)."""
+    bin_path = _ensure_cloudflared_binary()
+    if not bin_path:
+        return None, None
+
+    url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com\b")
+    for attempt in range(1, max(1, attempts) + 1):
+        proc = subprocess.Popen(
+            [
+                bin_path,
+                "tunnel",
+                "--config",
+                "/dev/null",
+                "--edge-ip-version",
+                "4",
+                "--protocol",
+                "http2",
+                "--url",
+                f"http://127.0.0.1:{port}",
+                "--no-autoupdate",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+        )
+
+        found_url: list[str] = []
+        recent_lines: list[str] = []
+        url_ev = threading.Event()
+        reg_ev = threading.Event()
+        exit_ev = threading.Event()
+
+        def _reader(p: subprocess.Popen = proc) -> None:
+            try:
+                if not p.stdout:
+                    return
+                for line in p.stdout:
+                    clean = _strip_ansi(line.rstrip())
+                    if clean:
+                        recent_lines.append(clean)
+                        if len(recent_lines) > 40:
+                            del recent_lines[: len(recent_lines) - 40]
+                    if not url_ev.is_set():
+                        m = url_re.search(clean)
+                        if m:
+                            found_url.append(m.group(0))
+                            url_ev.set()
+                    if "registered tunnel connection" in clean.lower():
+                        reg_ev.set()
+            finally:
+                exit_ev.set()
+                url_ev.set()
+                reg_ev.set()
+
+        threading.Thread(target=_reader, daemon=True).start()
+        url_ev.wait(timeout=timeout_s)
+        if found_url and not exit_ev.is_set() and not reg_ev.is_set():
+            reg_ev.wait(timeout=register_grace_s)
+        if found_url and proc.poll() is None:
+            if reg_ev.is_set():
+                host = urlparse(found_url[0]).hostname or ""
+                _wait_for_public_dns(host, timeout_s=8.0)
+            return proc, found_url[0]
+        if recent_lines:
+            print(
+                f"Cloudflared attempt {attempt}/{max(1, attempts)} did not register URL. Last output:\n"
+                + "\n".join(recent_lines[-8:])
+            )
+        _terminate_proc(proc)
     return None, None
 
 
-def _verify_url_reachable(base_url: str, timeout_s: float = 12.0, initial_delay_s: float = 0.0) -> bool:
-    """Poll `{base_url}/api/status` until HTTP 200 JSON to confirm DNS + reverse proxy routing."""
+def _is_dns_error(detail: str) -> bool:
+    low = detail.lower()
+    return any(
+        tok in low
+        for tok in (
+            "nameresolutionerror",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "getaddrinfo failed",
+            "nodename nor servname",
+        )
+    )
+
+
+def _verify_url_reachable(
+    base_url: str,
+    timeout_s: float = 12.0,
+    initial_delay_s: float = 0.0,
+    *,
+    proc: subprocess.Popen | None = None,
+    headers: dict[str, str] | None = None,
+    reason_out: list[str] | None = None,
+    path: str = "/api/health",
+) -> bool:
+    """Poll `{base_url}{path}` until HTTP 200 JSON to confirm DNS + reverse proxy routing."""
     if initial_delay_s > 0:
         time.sleep(initial_delay_s)
     deadline = time.perf_counter() + timeout_s
-    target = f"{base_url.rstrip('/')}/api/status"
+    clean_base = base_url.rstrip("/")
+    active_path = path
+    req_headers = {
+        "User-Agent": "qwen4-workbench-healthcheck/1.0",
+        "X-Pinggy-No-Screen": "1",
+    }
+    if headers:
+        req_headers.update(headers)
+    last_reason = "timed out waiting for HTTP 200 JSON"
+
     while time.perf_counter() < deadline:
+        if proc is not None and proc.poll() is not None:
+            last_reason = f"tunnel process exited with code {proc.returncode}"
+            break
+        target = f"{clean_base}{active_path}"
         try:
-            resp = requests.get(target, timeout=6)
-            ctype = resp.headers.get("Content-Type", "").lower()
-            if resp.status_code == 200 and "html" not in ctype:
-                return True
-        except Exception:
-            pass
+            resp = requests.get(target, headers=req_headers, timeout=6)
+            ctype = str(resp.headers.get("Content-Type", "")).lower()
+            if resp.status_code == 200:
+                if "json" in ctype and "html" not in ctype:
+                    body_text = getattr(resp, "text", None)
+                    if isinstance(body_text, str):
+                        try:
+                            parsed = json.loads(body_text)
+                        except Exception as exc:
+                            last_reason = f"HTTP 200 invalid JSON: {exc}"
+                        else:
+                            if isinstance(parsed, dict):
+                                return True
+                            last_reason = "HTTP 200 JSON payload was not an object"
+                    else:
+                        return True
+                else:
+                    last_reason = f"HTTP 200 unexpected Content-Type '{ctype or 'none'}' (likely proxy interstitial)"
+            elif resp.status_code == 404 and active_path == "/api/health":
+                active_path = "/api/status"
+                continue
+            else:
+                last_reason = f"HTTP {resp.status_code} ({ctype or 'no content-type'})"
+        except Exception as exc:
+            last_reason = f"{type(exc).__name__}: {exc}"
         time.sleep(1.0)
+
+    if reason_out is not None:
+        reason_out.append(last_reason)
     return False
 
 
 def _extract_localhost_run_url(line: str) -> str | None:
     """Extract the assigned tunnel URL from localhost.run output, ignoring banner/docs URLs."""
-    lower = line.lower()
+    clean = _strip_ansi(line)
+    lower = clean.lower()
     if "admin.localhost.run" in lower or "localhost.run/docs" in lower:
         return None
-    m = re.search(r"https://[a-zA-Z0-9.-]+\.lhr\.life\b", line)
+    m = re.search(r"https://[a-zA-Z0-9.-]+\.(?:lhr\.life|lhr\.rocks)\b", clean)
     if m:
         return m.group(0)
-    m = re.search(r"https://(?!admin\.|www\.)[a-zA-Z0-9-]+\.localhost\.run\b", line)
+    m = re.search(r"https://(?!admin\.|www\.)[a-zA-Z0-9-]+\.localhost\.run\b", clean)
     if m and "tunneled" in lower:
         return m.group(0)
     return None
 
 
-def _start_localhost_run_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess.Popen | None, str | None]:
-    """Fallback zero-signup SSH HTTP tunnel via nokey@localhost.run."""
+def _start_localhost_run_tunnel(
+    port: int,
+    timeout_s: float = 18.0,
+    ssh_ports: tuple[int, ...] = (22, 443),
+) -> tuple[subprocess.Popen | None, str | None]:
+    """Fallback zero-signup SSH HTTP tunnel via nokey@localhost.run (tries port 22, then 443)."""
     if not shutil.which("ssh"):
         return None, None
-    proc = subprocess.Popen(
-        [
+    for ssh_port in ssh_ports:
+        cmd = [
             "ssh",
+            "-F",
+            "/dev/null",
             "-T",
             "-n",
             "-o",
             "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
             "-o",
             "ConnectTimeout=10",
             "-o",
@@ -630,44 +840,75 @@ def _start_localhost_run_tunnel(port: int, timeout_s: float = 18.0) -> tuple[sub
             "UserKnownHostsFile=/dev/null",
             "-o",
             "ServerAliveInterval=30",
-            "-R",
-            f"80:127.0.0.1:{port}",
-            "nokey@localhost.run",
-        ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    found: list[str] = []
-    recent_lines: list[str] = []
-    ev = threading.Event()
+            "-o",
+            "ServerAliveCountMax=3",
+            "-o",
+            "TCPKeepAlive=yes",
+        ]
+        if ssh_port != 22:
+            cmd.extend(["-p", str(ssh_port)])
+        cmd.extend(["-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"])
 
-    def _reader() -> None:
-        try:
-            if not proc.stdout:
-                return
-            for line in proc.stdout:
-                clean = line.rstrip()
-                if clean and len(recent_lines) < 40 and not clean.startswith("   "):
-                    recent_lines.append(clean)
-                if not ev.is_set():
-                    url = _extract_localhost_run_url(clean)
-                    if url:
-                        found.append(url)
-                        ev.set()
-        finally:
-            ev.set()
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+        )
+        found: list[str] = []
+        recent_lines: list[str] = []
+        ev = threading.Event()
 
-    threading.Thread(target=_reader, daemon=True).start()
-    ev.wait(timeout=timeout_s)
-    if found and _verify_url_reachable(found[0], timeout_s=10.0, initial_delay_s=0.5):
-        return proc, found[0]
-    if recent_lines and not found:
-        print("localhost.run tunnel did not return URL. Last output:\n" + "\n".join(recent_lines[-6:]))
-    if proc.poll() is None:
-        proc.terminate()
+        def _reader(p: subprocess.Popen = proc) -> None:
+            try:
+                if not p.stdout:
+                    return
+                for line in p.stdout:
+                    clean = _strip_ansi(line.rstrip())
+                    if clean and not clean.startswith("   "):
+                        recent_lines.append(clean)
+                        if len(recent_lines) > 40:
+                            del recent_lines[: len(recent_lines) - 40]
+                    if not ev.is_set():
+                        url = _extract_localhost_run_url(clean)
+                        if url:
+                            found.append(url)
+                            ev.set()
+            finally:
+                ev.set()
+
+        threading.Thread(target=_reader, daemon=True).start()
+        ev.wait(timeout=timeout_s)
+        if found:
+            reasons: list[str] = []
+            if _verify_url_reachable(
+                found[0],
+                timeout_s=12.0,
+                initial_delay_s=0.5,
+                proc=proc,
+                reason_out=reasons,
+            ):
+                return proc, found[0]
+            detail = reasons[0] if reasons else "health check failed"
+            print(f"localhost.run (port {ssh_port}) URL {found[0]} failed health check ({detail}).")
+        elif recent_lines:
+            print(f"localhost.run (port {ssh_port}) did not return URL. Last output:\n" + "\n".join(recent_lines[-6:]))
+        _terminate_proc(proc)
     return None, None
+
+
+_PINGGY_URL_RE = re.compile(
+    r"https://[a-zA-Z0-9.-]+\.(?:run\.pinggy-free\.link|a\.free\.pinggy\.link|free\.pinggy\.link|free\.pinggy\.net|pinggy\.link)\b"
+)
+
+
+def _extract_pinggy_url(text: str) -> str | None:
+    clean = _strip_ansi(text)
+    m = _PINGGY_URL_RE.search(clean)
+    return m.group(0) if m else None
 
 
 def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess.Popen | None, str | None]:
@@ -696,11 +937,17 @@ def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess
         proc = subprocess.Popen(
             [
                 "ssh",
+                "-F",
+                "/dev/null",
                 "-T",
                 "-p",
                 "443",
                 "-i",
                 str(key_path),
+                "-o",
+                "IdentitiesOnly=yes",
+                "-o",
+                "ExitOnForwardFailure=yes",
                 "-o",
                 "ConnectTimeout=10",
                 "-o",
@@ -709,6 +956,10 @@ def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess
                 "UserKnownHostsFile=/dev/null",
                 "-o",
                 "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "TCPKeepAlive=yes",
                 "-R",
                 f"0:127.0.0.1:{port}",
                 "free@a.pinggy.io",
@@ -718,7 +969,8 @@ def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess
             stderr=slave,
             close_fds=True,
         )
-    except Exception:
+    except Exception as exc:
+        print(f"pinggy tunnel failed to start ({exc}).")
         os.close(slave)
         os.close(master)
         shutil.rmtree(key_dir, ignore_errors=True)
@@ -726,8 +978,8 @@ def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess
     os.close(slave)
 
     found: list[str] = []
+    recent_buf: list[str] = []
     ev = threading.Event()
-    url_re = re.compile(r"https://[a-zA-Z0-9.-]+\.(?:run\.pinggy-free\.link|free\.pinggy\.net|a\.free\.pinggy\.link)\b")
 
     def _cleanup() -> None:
         try:
@@ -754,6 +1006,11 @@ def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess
                     break
                 text = chunk.decode("utf-8", errors="replace")
                 buf = (buf + text)[-4096:]
+                clean = _strip_ansi(text).strip()
+                if clean:
+                    recent_buf.append(clean)
+                    if len(recent_buf) > 12:
+                        del recent_buf[: len(recent_buf) - 12]
                 if not sent_pw and "password:" in buf.lower():
                     sent_pw = True
                     try:
@@ -761,20 +1018,33 @@ def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess
                     except OSError:
                         pass
                 if not ev.is_set():
-                    m = url_re.search(buf)
-                    if m:
-                        found.append(m.group(0))
+                    url = _extract_pinggy_url(buf)
+                    if url:
+                        found.append(url)
                         ev.set()
         finally:
             ev.set()
 
     threading.Thread(target=_reader, daemon=True).start()
     ev.wait(timeout=timeout_s)
-    if found and _verify_url_reachable(found[0], timeout_s=10.0, initial_delay_s=0.5):
-        _ACTIVE_WEB["cleanup"].append(_cleanup)
-        return proc, found[0]
-    if proc.poll() is None:
-        proc.terminate()
+    if found:
+        reasons: list[str] = []
+        if _verify_url_reachable(
+            found[0],
+            timeout_s=12.0,
+            initial_delay_s=0.5,
+            proc=proc,
+            headers={"X-Pinggy-No-Screen": "1"},
+            reason_out=reasons,
+        ):
+            _ACTIVE_WEB["cleanup"].append(_cleanup)
+            return proc, found[0]
+        detail = reasons[0] if reasons else "health check failed"
+        print(f"pinggy URL {found[0]} failed health check ({detail}).")
+    elif recent_buf:
+        tail = " | ".join(recent_buf[-4:])[:300]
+        print(f"pinggy did not return URL. Last output: {tail}")
+    _terminate_proc(proc)
     _cleanup()
     return None, None
 
@@ -783,11 +1053,24 @@ def _start_public_tunnel(port: int) -> tuple[subprocess.Popen | None, str | None
     """Start and verify a public HTTPS tunnel (cloudflared http2 -> localhost.run -> pinggy:443)."""
     tun_proc, url = _start_cloudflared_tunnel(port)
     if url:
-        if _verify_url_reachable(url, timeout_s=25.0, initial_delay_s=2.0):
+        reasons: list[str] = []
+        if _verify_url_reachable(
+            url,
+            timeout_s=25.0,
+            initial_delay_s=3.0,
+            proc=tun_proc,
+            reason_out=reasons,
+        ):
             return tun_proc, url
-        print(f"Cloudflare URL {url} failed health check; trying fallback tunnel...")
-        if tun_proc is not None and tun_proc.poll() is None:
-            tun_proc.terminate()
+        detail = reasons[0] if reasons else "health check failed"
+        if _is_dns_error(detail):
+            print(
+                f"Cloudflare URL {url} failed health check ({detail} — Colab VM DNS may have cached NXDOMAIN); "
+                "trying fallback tunnel..."
+            )
+        else:
+            print(f"Cloudflare URL {url} failed health check ({detail}); trying fallback tunnel...")
+        _terminate_proc(tun_proc)
     tun_proc, url = _start_localhost_run_tunnel(port)
     if url:
         return tun_proc, url
@@ -798,12 +1081,19 @@ def stop_ui() -> None:
     """Stop active custom web server and optional tunnel."""
     srv = _ACTIVE_WEB.get("server")
     if srv is not None:
-        srv.shutdown()
-        srv.server_close()
+        try:
+            srv.shutdown()
+        except Exception:
+            pass
+        try:
+            srv.server_close()
+        except Exception:
+            pass
         _ACTIVE_WEB["server"] = None
+    _ACTIVE_WEB["thread"] = None
     tun = _ACTIVE_WEB.get("tunnel")
-    if tun is not None and tun.poll() is None:
-        tun.terminate()
+    if tun is not None:
+        _terminate_proc(tun)
         _ACTIVE_WEB["tunnel"] = None
     for fn in list(_ACTIVE_WEB.get("cleanup") or []):
         try:
@@ -811,6 +1101,17 @@ def stop_ui() -> None:
         except Exception:
             pass
     _ACTIVE_WEB["cleanup"] = []
+
+
+def _normalize_proxy_url(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned.startswith(("http://", "https://")):
+        return None
+    if "?" not in cleaned and "#" not in cleaned and not cleaned.endswith("/"):
+        cleaned += "/"
+    return cleaned
 
 
 def launch_ui(
@@ -823,9 +1124,9 @@ def launch_ui(
 ) -> dict[str, Any]:
     """Launch the custom Fast/SSE Web Workbench UI and expose it on Colab or localhost."""
     stop_ui()
-    listen_port = _find_free_port(port)
     in_colab = "google.colab" in sys.modules
     bind_host = "0.0.0.0" if in_colab else "127.0.0.1"
+    listen_port = _find_free_port(port, host=bind_host)
     server = create_web_server(agent=agent, harness=harness, host=bind_host, port=listen_port, quiet=not debug)
     listen_port = int(server.server_address[1])
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -834,18 +1135,28 @@ def launch_ui(
     _ACTIVE_WEB["thread"] = thread
 
     local_url = f"http://127.0.0.1:{listen_port}"
+    local_reasons: list[str] = []
+    if not _verify_url_reachable(local_url, timeout_s=5.0, reason_out=local_reasons):
+        detail = local_reasons[0] if local_reasons else "unknown error"
+        print(f"Warning: local Workbench server failed self-check at {local_url}/api/health ({detail}).")
+
     colab_proxy_url = None
     public_url = None
+    iframe_shown = False
 
     if in_colab:
         try:
             from google.colab import output  # type: ignore
 
             try:
-                colab_proxy_url = output.eval_js(f"google.colab.kernel.proxyPort({listen_port}, {{'cache': false}})")
+                raw_proxy = output.eval_js(f"google.colab.kernel.proxyPort({listen_port}, {{'cache': false}})")
             except Exception:
-                colab_proxy_url = output.eval_js(f"google.colab.kernel.proxyPort({listen_port})")
-        except Exception:
+                raw_proxy = output.eval_js(f"google.colab.kernel.proxyPort({listen_port})")
+            colab_proxy_url = _normalize_proxy_url(raw_proxy)
+            if not colab_proxy_url:
+                print(f"Warning: Colab proxyPort({listen_port}) returned invalid URL: {raw_proxy!r}")
+        except Exception as exc:
+            print(f"Warning: Colab proxyPort({listen_port}) failed: {exc}")
             colab_proxy_url = None
 
     if share:
@@ -855,10 +1166,22 @@ def launch_ui(
     if public_url:
         print(f"\nOpen Workbench (Public HTTPS): {public_url}")
     if colab_proxy_url:
-        print(f"Open Workbench (Colab Proxy) : {colab_proxy_url}")
-    if not public_url and not colab_proxy_url:
+        note = " (note: new tabs may be blocked by browser storage partitioning)" if public_url else ""
+        print(f"Open Workbench (Colab Proxy) : {colab_proxy_url}{note}")
+    if not public_url and in_colab:
+        try:
+            from google.colab import output  # type: ignore
+
+            if hasattr(output, "serve_kernel_port_as_iframe"):
+                output.serve_kernel_port_as_iframe(listen_port, width="100%", height="780")
+                iframe_shown = True
+                print("\nPublic tunnels unreachable; embedded Workbench inline via Colab iframe below.")
+        except Exception as exc:
+            print(f"Warning: Colab iframe fallback failed: {exc}")
+    if not public_url and not colab_proxy_url and not iframe_shown:
         print("\nWarning: public tunnel unreachable; only local loopback URL is active.")
-    print(f"Local Server                 : {local_url}")
+    local_label = "Local Server (Colab VM only)" if in_colab else "Local Server                 "
+    print(f"{local_label}: {local_url}")
     api_url = (agent.config or {}).get("api_base_url")
     if api_url:
         print(f"Model API (local)            : {api_url}")
@@ -873,8 +1196,9 @@ def launch_ui(
                     f'<a href="{public_url}" target="_blank" rel="noopener noreferrer">Public HTTPS ({public_url})</a>'
                 )
             if colab_proxy_url:
+                label = "Colab Proxy (fallback)" if public_url else "Colab Proxy (new tab — may be blocked by browser cookies)"
                 links.append(
-                    f'<a href="{colab_proxy_url}" target="_blank" rel="noopener noreferrer">Colab Proxy</a>'
+                    f'<a href="{colab_proxy_url}" target="_blank" rel="noopener noreferrer">{label}</a>'
                 )
             if not links:
                 links.append(f'<a href="{local_url}" target="_blank" rel="noopener noreferrer">{local_url}</a>')
@@ -895,4 +1219,5 @@ def launch_ui(
         "local_url": local_url,
         "colab_proxy_url": colab_proxy_url,
         "public_url": public_url,
+        "iframe_shown": iframe_shown,
     }
