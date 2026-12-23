@@ -40,7 +40,15 @@ def _get_active_web() -> dict[str, Any]:
     """Persist active server/tunnel handles across Colab cell module reloads."""
     state = getattr(sys, "_qwen4_active_web", None)
     if not isinstance(state, dict):
-        state = {"server": None, "thread": None, "tunnel": None, "cleanup": []}
+        state = {
+            "server": None,
+            "thread": None,
+            "tunnel": None,
+            "supervisor": None,
+            "public_url": None,
+            "tunnel_provider": None,
+            "cleanup": [],
+        }
         setattr(sys, "_qwen4_active_web", state)
     return state
 
@@ -734,6 +742,115 @@ def _is_dns_error(detail: str) -> bool:
     )
 
 
+_TUNNEL_SETTLE_S = 3.0
+_TUNNEL_FAIL_FAST_STATUSES = (502, 503, 504, 530)
+_SSH_SERVER_ALIVE_INTERVAL_S = 15
+_SSH_SERVER_ALIVE_COUNT_MAX = 3
+
+
+def _is_tunnel_disconnect_text(text: str) -> bool:
+    low = (text or "").lower()
+    return any(
+        tok in low
+        for tok in (
+            "this tunnel isn't connected",
+            "this tunnel is not connected",
+            "tunnel isn't connected",
+            "no tunnel here",
+            "tunnel not found",
+            "remote port forwarding failed",
+            "forwarding failed",
+            "bad gateway",
+        )
+    )
+
+
+def _is_ssh_disconnect_line(text: str) -> bool:
+    low = (text or "").lower()
+    return _is_tunnel_disconnect_text(low) or any(
+        tok in low
+        for tok in (
+            "connection closed",
+            "connection reset by peer",
+            "broken pipe",
+            "client_loop: send disconnect",
+        )
+    )
+
+
+def _is_hard_tunnel_failure(detail: str) -> bool:
+    low = (detail or "").lower()
+    return (
+        "exited with code" in low
+        or "exited (" in low
+        or "reported disconnect" in low
+        or "tunnel disconnected" in low
+        or _is_tunnel_disconnect_text(low)
+        or any(f"http {code}" in low for code in _TUNNEL_FAIL_FAST_STATUSES)
+    )
+
+
+def _run_cleanups(cleanups: list[Any] | None) -> None:
+    if not cleanups:
+        return
+    pending = list(cleanups)
+    cleanups.clear()
+    for fn in pending:
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def _ssh_tunnel_cmd(
+    *,
+    ssh_port: int,
+    remote_spec: str,
+    target: str,
+    key_path: Path | None = None,
+    batch_mode: bool = False,
+    connect_timeout_s: int = 10,
+) -> list[str]:
+    cmd = [
+        "ssh",
+        "-F",
+        "/dev/null",
+        "-T",
+    ]
+    if batch_mode:
+        cmd.extend(["-n", "-o", "BatchMode=yes"])
+    if ssh_port != 22:
+        cmd.extend(["-p", str(ssh_port)])
+    if key_path is not None:
+        cmd.extend(["-i", str(key_path)])
+    cmd.extend(
+        [
+            "-o",
+            "IdentitiesOnly=yes",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-o",
+            f"ConnectTimeout={connect_timeout_s}",
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            f"ServerAliveInterval={_SSH_SERVER_ALIVE_INTERVAL_S}",
+            "-o",
+            f"ServerAliveCountMax={_SSH_SERVER_ALIVE_COUNT_MAX}",
+            "-o",
+            "TCPKeepAlive=yes",
+            "-o",
+            "IPQoS=none",
+            "-R",
+            remote_spec,
+            target,
+        ]
+    )
+    return cmd
+
+
 def _verify_url_reachable(
     base_url: str,
     timeout_s: float = 12.0,
@@ -743,6 +860,8 @@ def _verify_url_reachable(
     headers: dict[str, str] | None = None,
     reason_out: list[str] | None = None,
     path: str = "/api/health",
+    max_attempts: int | None = None,
+    fail_fast_statuses: tuple[int, ...] = (),
 ) -> bool:
     """Poll `{base_url}{path}` until HTTP 200 JSON to confirm DNS + reverse proxy routing."""
     if initial_delay_s > 0:
@@ -753,22 +872,27 @@ def _verify_url_reachable(
     req_headers = {
         "User-Agent": "qwen4-workbench-healthcheck/1.0",
         "X-Pinggy-No-Screen": "1",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache",
+        "Connection": "close",
     }
     if headers:
         req_headers.update(headers)
     last_reason = "timed out waiting for HTTP 200 JSON"
+    attempts = 0
 
     while time.perf_counter() < deadline:
         if proc is not None and proc.poll() is not None:
             last_reason = f"tunnel process exited with code {proc.returncode}"
             break
         target = f"{clean_base}{active_path}"
+        attempts += 1
         try:
             resp = requests.get(target, headers=req_headers, timeout=6)
             ctype = str(resp.headers.get("Content-Type", "")).lower()
+            body_text = getattr(resp, "text", None)
             if resp.status_code == 200:
                 if "json" in ctype and "html" not in ctype:
-                    body_text = getattr(resp, "text", None)
                     if isinstance(body_text, str):
                         try:
                             parsed = json.loads(body_text)
@@ -781,19 +905,109 @@ def _verify_url_reachable(
                     else:
                         return True
                 else:
+                    if isinstance(body_text, str) and _is_tunnel_disconnect_text(body_text):
+                        last_reason = "HTTP 200 tunnel disconnected page"
+                        break
                     last_reason = f"HTTP 200 unexpected Content-Type '{ctype or 'none'}' (likely proxy interstitial)"
             elif resp.status_code == 404 and active_path == "/api/health":
                 active_path = "/api/status"
+                attempts -= 1
                 continue
             else:
+                if isinstance(body_text, str) and _is_tunnel_disconnect_text(body_text):
+                    last_reason = f"HTTP {resp.status_code} tunnel disconnected ({ctype or 'no content-type'})"
+                    break
                 last_reason = f"HTTP {resp.status_code} ({ctype or 'no content-type'})"
+                if resp.status_code in fail_fast_statuses:
+                    break
         except Exception as exc:
             last_reason = f"{type(exc).__name__}: {exc}"
+        if max_attempts is not None and attempts >= max_attempts:
+            break
         time.sleep(1.0)
 
     if reason_out is not None:
         reason_out.append(last_reason)
     return False
+
+
+def _verify_url_stable(
+    base_url: str,
+    timeout_s: float = 12.0,
+    initial_delay_s: float = 0.0,
+    *,
+    settle_s: float = _TUNNEL_SETTLE_S,
+    second_timeout_s: float = 8.0,
+    proc: subprocess.Popen | None = None,
+    headers: dict[str, str] | None = None,
+    reason_out: list[str] | None = None,
+    path: str = "/api/health",
+    stop_event: threading.Event | None = None,
+    disconnected_event: threading.Event | None = None,
+) -> bool:
+    """Verify tunnel URL twice spaced apart to catch tunnels that drop immediately after opening."""
+    first_reasons: list[str] = []
+    if not _verify_url_reachable(
+        base_url,
+        timeout_s=timeout_s,
+        initial_delay_s=initial_delay_s,
+        proc=proc,
+        headers=headers,
+        reason_out=first_reasons,
+        path=path,
+    ):
+        if reason_out is not None:
+            reason_out.append(first_reasons[0] if first_reasons else "first health check failed")
+        return False
+
+    if disconnected_event is not None and disconnected_event.is_set():
+        if reason_out is not None:
+            reason_out.append("tunnel reported disconnect after first check")
+        return False
+
+    if settle_s > 0:
+        wait_deadline = time.perf_counter() + settle_s
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                if reason_out is not None:
+                    reason_out.append("stopped during stability wait")
+                return False
+            if proc is not None and proc.poll() is not None:
+                if reason_out is not None:
+                    reason_out.append(f"tunnel process exited with code {proc.returncode} during stability wait")
+                return False
+            if disconnected_event is not None and disconnected_event.is_set():
+                if reason_out is not None:
+                    reason_out.append("tunnel reported disconnect during stability wait")
+                return False
+            remaining = wait_deadline - time.perf_counter()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.25, remaining))
+
+    second_reasons: list[str] = []
+    if not _verify_url_reachable(
+        base_url,
+        timeout_s=second_timeout_s,
+        initial_delay_s=0.0,
+        proc=proc,
+        headers=headers,
+        reason_out=second_reasons,
+        path=path,
+        max_attempts=1,
+        fail_fast_statuses=_TUNNEL_FAIL_FAST_STATUSES,
+    ):
+        detail = second_reasons[0] if second_reasons else "unreachable"
+        if reason_out is not None:
+            reason_out.append(f"second check failed after {settle_s:.1f}s ({detail})")
+        return False
+
+    if disconnected_event is not None and disconnected_event.is_set():
+        if reason_out is not None:
+            reason_out.append("tunnel reported disconnect after second check")
+        return False
+
+    return True
 
 
 def _extract_localhost_run_url(line: str) -> str | None:
@@ -815,39 +1029,19 @@ def _start_localhost_run_tunnel(
     port: int,
     timeout_s: float = 18.0,
     ssh_ports: tuple[int, ...] = (22, 443),
+    *,
+    settle_s: float = _TUNNEL_SETTLE_S,
 ) -> tuple[subprocess.Popen | None, str | None]:
-    """Fallback zero-signup SSH HTTP tunnel via nokey@localhost.run (tries port 22, then 443)."""
+    """Last-resort zero-signup SSH HTTP tunnel via nokey@localhost.run (tries port 22, then 443)."""
     if not shutil.which("ssh"):
         return None, None
     for ssh_port in ssh_ports:
-        cmd = [
-            "ssh",
-            "-F",
-            "/dev/null",
-            "-T",
-            "-n",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "IdentitiesOnly=yes",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "TCPKeepAlive=yes",
-        ]
-        if ssh_port != 22:
-            cmd.extend(["-p", str(ssh_port)])
-        cmd.extend(["-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"])
+        cmd = _ssh_tunnel_cmd(
+            ssh_port=ssh_port,
+            remote_spec=f"80:127.0.0.1:{port}",
+            target="nokey@localhost.run",
+            batch_mode=True,
+        )
 
         proc = subprocess.Popen(
             cmd,
@@ -861,8 +1055,9 @@ def _start_localhost_run_tunnel(
         found: list[str] = []
         recent_lines: list[str] = []
         ev = threading.Event()
+        disconnected_ev = threading.Event()
 
-        def _reader(p: subprocess.Popen = proc) -> None:
+        def _reader(p: subprocess.Popen = proc, d_ev: threading.Event = disconnected_ev) -> None:
             try:
                 if not p.stdout:
                     return
@@ -877,6 +1072,8 @@ def _start_localhost_run_tunnel(
                         if url:
                             found.append(url)
                             ev.set()
+                    elif _is_ssh_disconnect_line(clean):
+                        d_ev.set()
             finally:
                 ev.set()
 
@@ -884,12 +1081,14 @@ def _start_localhost_run_tunnel(
         ev.wait(timeout=timeout_s)
         if found:
             reasons: list[str] = []
-            if _verify_url_reachable(
+            if _verify_url_stable(
                 found[0],
                 timeout_s=12.0,
                 initial_delay_s=0.5,
+                settle_s=settle_s,
                 proc=proc,
                 reason_out=reasons,
+                disconnected_event=disconnected_ev,
             ):
                 return proc, found[0]
             detail = reasons[0] if reasons else "health check failed"
@@ -911,8 +1110,15 @@ def _extract_pinggy_url(text: str) -> str | None:
     return m.group(0) if m else None
 
 
-def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess.Popen | None, str | None]:
-    """Fallback zero-signup SSH HTTP tunnel over port 443 via free@a.pinggy.io."""
+def _start_pinggy_tunnel(
+    port: int,
+    timeout_s: float = 18.0,
+    attempts: int = 2,
+    *,
+    settle_s: float = _TUNNEL_SETTLE_S,
+    cleanup_out: list[Any] | None = None,
+) -> tuple[subprocess.Popen | None, str | None]:
+    """Preferred SSH fallback: zero-signup HTTP tunnel over port 443 via free@a.pinggy.io."""
     if not shutil.which("ssh") or not shutil.which("ssh-keygen"):
         return None, None
     try:
@@ -920,165 +1126,379 @@ def _start_pinggy_tunnel(port: int, timeout_s: float = 18.0) -> tuple[subprocess
     except ImportError:
         return None, None
 
-    key_dir = tempfile.mkdtemp(prefix="qwen4_pinggy_")
-    key_path = Path(key_dir) / "id_ed25519"
-    try:
-        subprocess.run(
-            ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-q"],
-            check=True,
-            timeout=10,
-        )
-        master, slave = pty.openpty()
-    except Exception:
-        shutil.rmtree(key_dir, ignore_errors=True)
-        return None, None
-
-    try:
-        proc = subprocess.Popen(
-            [
-                "ssh",
-                "-F",
-                "/dev/null",
-                "-T",
-                "-p",
-                "443",
-                "-i",
-                str(key_path),
-                "-o",
-                "IdentitiesOnly=yes",
-                "-o",
-                "ExitOnForwardFailure=yes",
-                "-o",
-                "ConnectTimeout=10",
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                "-o",
-                "ServerAliveInterval=30",
-                "-o",
-                "ServerAliveCountMax=3",
-                "-o",
-                "TCPKeepAlive=yes",
-                "-R",
-                f"0:127.0.0.1:{port}",
-                "free@a.pinggy.io",
-            ],
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            close_fds=True,
-        )
-    except Exception as exc:
-        print(f"pinggy tunnel failed to start ({exc}).")
-        os.close(slave)
-        os.close(master)
-        shutil.rmtree(key_dir, ignore_errors=True)
-        return None, None
-    os.close(slave)
-
-    found: list[str] = []
-    recent_buf: list[str] = []
-    ev = threading.Event()
-
-    def _cleanup() -> None:
+    for attempt in range(1, max(1, attempts) + 1):
+        key_dir = tempfile.mkdtemp(prefix="qwen4_pinggy_")
+        key_path = Path(key_dir) / "id_ed25519"
         try:
+            subprocess.run(
+                ["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key_path), "-q"],
+                check=True,
+                timeout=10,
+            )
+            master, slave = pty.openpty()
+        except Exception:
+            shutil.rmtree(key_dir, ignore_errors=True)
+            return None, None
+
+        cmd = _ssh_tunnel_cmd(
+            ssh_port=443,
+            remote_spec=f"0:127.0.0.1:{port}",
+            target="free@a.pinggy.io",
+            key_path=key_path,
+            batch_mode=False,
+        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                close_fds=True,
+            )
+        except Exception as exc:
+            print(f"pinggy tunnel failed to start ({exc}).")
+            os.close(slave)
             os.close(master)
-        except OSError:
-            pass
-        shutil.rmtree(key_dir, ignore_errors=True)
+            shutil.rmtree(key_dir, ignore_errors=True)
+            return None, None
+        os.close(slave)
 
-    def _reader() -> None:
-        buf = ""
-        sent_pw = False
-        try:
-            while True:
-                r, _, _ = select.select([master], [], [], 0.5)
-                if not r:
-                    if proc.poll() is not None:
-                        break
-                    continue
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                text = chunk.decode("utf-8", errors="replace")
-                buf = (buf + text)[-4096:]
-                clean = _strip_ansi(text).strip()
-                if clean:
-                    recent_buf.append(clean)
-                    if len(recent_buf) > 12:
-                        del recent_buf[: len(recent_buf) - 12]
-                if not sent_pw and "password:" in buf.lower():
-                    sent_pw = True
+        found: list[str] = []
+        recent_buf: list[str] = []
+        ev = threading.Event()
+        disconnected_ev = threading.Event()
+        closed_flag = {"done": False}
+
+        def _cleanup(m: int = master, kd: str = key_dir, cf: dict[str, bool] = closed_flag) -> None:
+            if cf["done"]:
+                return
+            cf["done"] = True
+            try:
+                os.close(m)
+            except OSError:
+                pass
+            shutil.rmtree(kd, ignore_errors=True)
+
+        def _reader(
+            p: subprocess.Popen = proc,
+            m: int = master,
+            d_ev: threading.Event = disconnected_ev,
+        ) -> None:
+            buf = ""
+            sent_pw = False
+            try:
+                while True:
+                    r, _, _ = select.select([m], [], [], 0.5)
+                    if not r:
+                        if p.poll() is not None:
+                            break
+                        continue
                     try:
-                        os.write(master, b"\n")
+                        chunk = os.read(m, 4096)
                     except OSError:
-                        pass
-                if not ev.is_set():
-                    url = _extract_pinggy_url(buf)
-                    if url:
-                        found.append(url)
-                        ev.set()
-        finally:
-            ev.set()
+                        break
+                    if not chunk:
+                        break
+                    text = chunk.decode("utf-8", errors="replace")
+                    buf = (buf + text)[-4096:]
+                    clean = _strip_ansi(text).strip()
+                    if clean:
+                        recent_buf.append(clean)
+                        if len(recent_buf) > 12:
+                            del recent_buf[: len(recent_buf) - 12]
+                    if not sent_pw and "password:" in buf.lower():
+                        sent_pw = True
+                        try:
+                            os.write(m, b"\n")
+                        except OSError:
+                            pass
+                    if not ev.is_set():
+                        url = _extract_pinggy_url(buf)
+                        if url:
+                            found.append(url)
+                            ev.set()
+                    elif _is_ssh_disconnect_line(clean):
+                        d_ev.set()
+            finally:
+                ev.set()
 
-    threading.Thread(target=_reader, daemon=True).start()
-    ev.wait(timeout=timeout_s)
-    if found:
-        reasons: list[str] = []
-        if _verify_url_reachable(
-            found[0],
-            timeout_s=12.0,
-            initial_delay_s=0.5,
-            proc=proc,
-            headers={"X-Pinggy-No-Screen": "1"},
-            reason_out=reasons,
-        ):
-            _ACTIVE_WEB["cleanup"].append(_cleanup)
-            return proc, found[0]
-        detail = reasons[0] if reasons else "health check failed"
-        print(f"pinggy URL {found[0]} failed health check ({detail}).")
-    elif recent_buf:
-        tail = " | ".join(recent_buf[-4:])[:300]
-        print(f"pinggy did not return URL. Last output: {tail}")
-    _terminate_proc(proc)
-    _cleanup()
+        threading.Thread(target=_reader, daemon=True).start()
+        ev.wait(timeout=timeout_s)
+        if found:
+            reasons: list[str] = []
+            if _verify_url_stable(
+                found[0],
+                timeout_s=12.0,
+                initial_delay_s=0.5,
+                settle_s=settle_s,
+                proc=proc,
+                headers={"X-Pinggy-No-Screen": "1"},
+                reason_out=reasons,
+                disconnected_event=disconnected_ev,
+            ):
+                if cleanup_out is not None:
+                    cleanup_out.append(_cleanup)
+                else:
+                    _ACTIVE_WEB.setdefault("cleanup", []).append(_cleanup)
+                return proc, found[0]
+            detail = reasons[0] if reasons else "health check failed"
+            print(f"pinggy attempt {attempt}/{max(1, attempts)} URL {found[0]} failed health check ({detail}).")
+        elif recent_buf:
+            tail = " | ".join(recent_buf[-4:])[:300]
+            print(f"pinggy attempt {attempt}/{max(1, attempts)} did not return URL. Last output: {tail}")
+        _terminate_proc(proc)
+        _cleanup()
     return None, None
 
 
-def _start_public_tunnel(port: int) -> tuple[subprocess.Popen | None, str | None]:
-    """Start and verify a public HTTPS tunnel (cloudflared http2 -> localhost.run -> pinggy:443)."""
+def _start_public_tunnel(
+    port: int,
+    *,
+    settle_s: float = _TUNNEL_SETTLE_S,
+    provider_out: list[str] | None = None,
+    cleanup_out: list[Any] | None = None,
+) -> tuple[subprocess.Popen | None, str | None]:
+    """Start and verify (twice, spaced) a public HTTPS tunnel: cloudflared -> pinggy -> localhost.run."""
     tun_proc, url = _start_cloudflared_tunnel(port)
     if url:
         reasons: list[str] = []
-        if _verify_url_reachable(
+        if _verify_url_stable(
             url,
             timeout_s=25.0,
             initial_delay_s=3.0,
+            settle_s=settle_s,
             proc=tun_proc,
             reason_out=reasons,
         ):
+            if provider_out is not None:
+                provider_out.append("cloudflared")
             return tun_proc, url
         detail = reasons[0] if reasons else "health check failed"
         if _is_dns_error(detail):
             print(
                 f"Cloudflare URL {url} failed health check ({detail} — Colab VM DNS may have cached NXDOMAIN); "
-                "trying fallback tunnel..."
+                "trying Pinggy fallback..."
             )
         else:
-            print(f"Cloudflare URL {url} failed health check ({detail}); trying fallback tunnel...")
+            print(f"Cloudflare URL {url} failed health check ({detail}); trying Pinggy fallback...")
         _terminate_proc(tun_proc)
-    tun_proc, url = _start_localhost_run_tunnel(port)
+
+    pinggy_cleanups: list[Any] = []
+    tun_proc, url = _start_pinggy_tunnel(port, settle_s=settle_s, cleanup_out=pinggy_cleanups)
     if url:
+        if cleanup_out is not None:
+            cleanup_out.extend(pinggy_cleanups)
+        else:
+            _ACTIVE_WEB.setdefault("cleanup", []).extend(pinggy_cleanups)
+        if provider_out is not None:
+            provider_out.append("pinggy")
         return tun_proc, url
-    return _start_pinggy_tunnel(port)
+    _run_cleanups(pinggy_cleanups)
+
+    print("Cloudflare and Pinggy unavailable; trying localhost.run as last resort...")
+    tun_proc, url = _start_localhost_run_tunnel(port, settle_s=settle_s)
+    if url and provider_out is not None:
+        provider_out.append("localhost.run")
+    return tun_proc, url
+
+
+class _TunnelSupervisor:
+    """Background watchdog that monitors the active public tunnel and auto-restarts it on failure."""
+
+    def __init__(
+        self,
+        port: int,
+        proc: subprocess.Popen | None,
+        public_url: str | None,
+        *,
+        provider: str | None = None,
+        cleanups: list[Any] | None = None,
+        check_interval_s: float = 20.0,
+        probe_timeout_s: float = 8.0,
+        fail_threshold: int = 2,
+        restart_backoff_s: float = 3.0,
+        max_backoff_s: float = 30.0,
+        max_restarts: int | None = None,
+        on_restart: Any = None,
+    ) -> None:
+        self.port = port
+        self.proc = proc
+        self.public_url = public_url
+        self.provider = provider
+        self._cleanups: list[Any] = list(cleanups or [])
+        self.check_interval_s = max(0.05, float(check_interval_s))
+        self.probe_timeout_s = max(0.5, float(probe_timeout_s))
+        self.fail_threshold = max(1, int(fail_threshold))
+        self.restart_backoff_s = max(0.05, float(restart_backoff_s))
+        self.max_backoff_s = max(self.restart_backoff_s, float(max_backoff_s))
+        self.max_restarts = max_restarts
+        self.on_restart = on_restart
+
+        self.restart_count = 0
+        self.consecutive_failures = 0
+        self.consecutive_restart_failures = 0
+        self.last_error: str | None = None
+        self._lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._run,
+                name="qwen4-tunnel-supervisor",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self, join_timeout_s: float = 2.0) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=join_timeout_s)
+        with self._lock:
+            proc = self.proc
+            self.proc = None
+            cleanups = list(self._cleanups)
+            self._cleanups.clear()
+        _terminate_proc(proc)
+        _run_cleanups(cleanups)
+
+    def _run(self) -> None:
+        next_wait = self.check_interval_s
+        while not self._stop_event.wait(timeout=next_wait):
+            healthy = self.check_once()
+            if healthy:
+                next_wait = self.check_interval_s
+            else:
+                if self.public_url is not None and self.proc is not None:
+                    next_wait = self.check_interval_s
+                else:
+                    exp = min(self.consecutive_restart_failures, 4)
+                    next_wait = min(self.max_backoff_s, self.restart_backoff_s * (2 ** exp))
+
+    def check_once(self) -> bool:
+        if self._stop_event.is_set():
+            return True
+        with self._lock:
+            proc = self.proc
+            url = self.public_url
+
+        if proc is None or proc.poll() is not None:
+            code = getattr(proc, "returncode", None) if proc is not None else "missing"
+            reason = f"tunnel process exited with code {code}"
+            self.last_error = reason
+            self._restart(reason)
+            return False
+
+        if not url:
+            reason = "no active public tunnel URL"
+            self.last_error = reason
+            self._restart(reason)
+            return False
+
+        reasons: list[str] = []
+        ok = _verify_url_reachable(
+            url,
+            timeout_s=self.probe_timeout_s,
+            proc=proc,
+            reason_out=reasons,
+            max_attempts=1,
+            fail_fast_statuses=_TUNNEL_FAIL_FAST_STATUSES,
+        )
+        if ok:
+            with self._lock:
+                self.consecutive_failures = 0
+                self.last_error = None
+            return True
+
+        detail = reasons[0] if reasons else "health probe failed"
+        with self._lock:
+            self.consecutive_failures += 1
+            self.last_error = detail
+            should_restart = _is_hard_tunnel_failure(detail) or self.consecutive_failures >= self.fail_threshold
+
+        if should_restart:
+            self._restart(detail)
+            return False
+        return True
+
+    def _restart(self, reason: str) -> bool:
+        if self._stop_event.is_set():
+            return False
+        if self.max_restarts is not None and self.restart_count >= self.max_restarts:
+            return False
+
+        with self._lock:
+            old_proc = self.proc
+            self.proc = None
+            old_cleanups = list(self._cleanups)
+            self._cleanups.clear()
+        _terminate_proc(old_proc)
+        _run_cleanups(old_cleanups)
+
+        prov_out: list[str] = []
+        new_cleanups: list[Any] = []
+        new_proc, new_url = _start_public_tunnel(
+            self.port,
+            provider_out=prov_out,
+            cleanup_out=new_cleanups,
+        )
+        new_provider = prov_out[0] if prov_out else None
+
+        if self._stop_event.is_set():
+            _terminate_proc(new_proc)
+            _run_cleanups(new_cleanups)
+            return False
+
+        if new_url:
+            with self._lock:
+                self.proc = new_proc
+                self.public_url = new_url
+                self.provider = new_provider
+                self._cleanups = new_cleanups
+                self.restart_count += 1
+                self.consecutive_failures = 0
+                self.consecutive_restart_failures = 0
+                self.last_error = None
+            _ACTIVE_WEB["tunnel"] = new_proc
+            _ACTIVE_WEB["public_url"] = new_url
+            _ACTIVE_WEB["tunnel_provider"] = new_provider
+            via = f" via {new_provider}" if new_provider else ""
+            print(f"\n[tunnel] Previous tunnel failed ({reason}). Restarted{via}: {new_url}")
+            if self.on_restart is not None:
+                try:
+                    self.on_restart(new_url, new_provider)
+                except Exception:
+                    pass
+            return True
+
+        _terminate_proc(new_proc)
+        _run_cleanups(new_cleanups)
+        with self._lock:
+            self.proc = None
+            self.public_url = None
+            self.provider = None
+            self.consecutive_restart_failures += 1
+        _ACTIVE_WEB["tunnel"] = None
+        _ACTIVE_WEB["public_url"] = None
+        _ACTIVE_WEB["tunnel_provider"] = None
+        print(f"\n[tunnel] Auto-restart failed after '{reason}'; will retry with backoff.")
+        return False
 
 
 def stop_ui() -> None:
-    """Stop active custom web server and optional tunnel."""
+    """Stop active custom web server, tunnel watchdog, and optional tunnel."""
+    sup = _ACTIVE_WEB.get("supervisor")
+    _ACTIVE_WEB["supervisor"] = None
+    if sup is not None:
+        try:
+            sup.stop()
+        except Exception:
+            pass
     srv = _ACTIVE_WEB.get("server")
     if srv is not None:
         try:
@@ -1095,12 +1515,9 @@ def stop_ui() -> None:
     if tun is not None:
         _terminate_proc(tun)
         _ACTIVE_WEB["tunnel"] = None
-    for fn in list(_ACTIVE_WEB.get("cleanup") or []):
-        try:
-            fn()
-        except Exception:
-            pass
-    _ACTIVE_WEB["cleanup"] = []
+    _ACTIVE_WEB["public_url"] = None
+    _ACTIVE_WEB["tunnel_provider"] = None
+    _run_cleanups(_ACTIVE_WEB.get("cleanup"))
 
 
 def _normalize_proxy_url(raw: Any) -> str | None:
@@ -1142,6 +1559,7 @@ def launch_ui(
 
     colab_proxy_url = None
     public_url = None
+    tunnel_provider = None
     iframe_shown = False
 
     if in_colab:
@@ -1160,11 +1578,51 @@ def launch_ui(
             colab_proxy_url = None
 
     if share:
-        tun_proc, public_url = _start_public_tunnel(listen_port)
+        prov_out: list[str] = []
+        tun_cleanups: list[Any] = []
+        tun_proc, public_url = _start_public_tunnel(
+            listen_port,
+            provider_out=prov_out,
+            cleanup_out=tun_cleanups,
+        )
+        tunnel_provider = prov_out[0] if prov_out else None
         _ACTIVE_WEB["tunnel"] = tun_proc
+        _ACTIVE_WEB["public_url"] = public_url
+        _ACTIVE_WEB["tunnel_provider"] = tunnel_provider
+
+        def _on_tunnel_restart(new_url: str | None, new_provider: str | None) -> None:
+            if not (in_colab and new_url):
+                return
+            try:
+                from IPython.display import HTML, display
+
+                via = f" ({new_provider})" if new_provider else ""
+                display(
+                    HTML(
+                        f'<p><strong>Qwen 4 Workbench Tunnel Restarted{via}:</strong> '
+                        f'<a href="{new_url}" target="_blank" rel="noopener noreferrer">{new_url}</a></p>'
+                    )
+                )
+            except Exception:
+                pass
+
+        if tun_proc is not None and public_url:
+            supervisor = _TunnelSupervisor(
+                port=listen_port,
+                proc=tun_proc,
+                public_url=public_url,
+                provider=tunnel_provider,
+                cleanups=tun_cleanups,
+                on_restart=_on_tunnel_restart,
+            )
+            _ACTIVE_WEB["supervisor"] = supervisor
+            supervisor.start()
+        else:
+            _ACTIVE_WEB.setdefault("cleanup", []).extend(tun_cleanups)
 
     if public_url:
-        print(f"\nOpen Workbench (Public HTTPS): {public_url}")
+        provider_note = f" ({tunnel_provider})" if share and tunnel_provider else ""
+        print(f"\nOpen Workbench (Public HTTPS): {public_url}{provider_note}")
     if colab_proxy_url:
         note = " (note: new tabs may be blocked by browser storage partitioning)" if public_url else ""
         print(f"Open Workbench (Colab Proxy) : {colab_proxy_url}{note}")
@@ -1219,5 +1677,6 @@ def launch_ui(
         "local_url": local_url,
         "colab_proxy_url": colab_proxy_url,
         "public_url": public_url,
+        "tunnel_provider": tunnel_provider,
         "iframe_shown": iframe_shown,
     }

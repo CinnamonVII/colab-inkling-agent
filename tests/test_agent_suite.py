@@ -1309,27 +1309,35 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         fake_pinggy = MagicMock()
         fake_pinggy.poll.return_value = None
 
+        # Prefer Pinggy over localhost.run when Cloudflare fails verification
         with patch("qwen4_agent.ui._start_cloudflared_tunnel", return_value=(fake_cf, "https://dead.trycloudflare.com")), \
-             patch("qwen4_agent.ui._verify_url_reachable", return_value=False), \
-             patch("qwen4_agent.ui._start_localhost_run_tunnel", return_value=(fake_lhr, "https://ok.lhr.life")):
-            proc, url = _start_public_tunnel(7860)
+             patch("qwen4_agent.ui._verify_url_stable", return_value=False), \
+             patch("qwen4_agent.ui._start_pinggy_tunnel", return_value=(fake_pinggy, "https://ok.free.pinggy.net")) as m_pinggy, \
+             patch("qwen4_agent.ui._start_localhost_run_tunnel", return_value=(fake_lhr, "https://ok.lhr.life")) as m_lhr:
+            prov: list[str] = []
+            proc, url = _start_public_tunnel(7860, settle_s=0.0, provider_out=prov)
 
         fake_cf.terminate.assert_called_once()
-        self.assertEqual(url, "https://ok.lhr.life")
-        self.assertIs(proc, fake_lhr)
+        m_pinggy.assert_called_once()
+        m_lhr.assert_not_called()
+        self.assertEqual(url, "https://ok.free.pinggy.net")
+        self.assertIs(proc, fake_pinggy)
+        self.assertEqual(prov, ["pinggy"])
 
-        # When both cloudflared and localhost.run fail, falls back to pinggy:443
+        # Only fall back to localhost.run when both Cloudflare and Pinggy fail
         fake_cf2 = MagicMock()
         fake_cf2.poll.return_value = None
         with patch("qwen4_agent.ui._start_cloudflared_tunnel", return_value=(fake_cf2, "https://dead.trycloudflare.com")), \
-             patch("qwen4_agent.ui._verify_url_reachable", return_value=False), \
-             patch("qwen4_agent.ui._start_localhost_run_tunnel", return_value=(None, None)), \
-             patch("qwen4_agent.ui._start_pinggy_tunnel", return_value=(fake_pinggy, "https://ok.free.pinggy.net")):
-            proc2, url2 = _start_public_tunnel(7860)
+             patch("qwen4_agent.ui._verify_url_stable", return_value=False), \
+             patch("qwen4_agent.ui._start_pinggy_tunnel", return_value=(None, None)), \
+             patch("qwen4_agent.ui._start_localhost_run_tunnel", return_value=(fake_lhr, "https://ok.lhr.life")):
+            prov2: list[str] = []
+            proc2, url2 = _start_public_tunnel(7860, settle_s=0.0, provider_out=prov2)
 
         fake_cf2.terminate.assert_called_once()
-        self.assertEqual(url2, "https://ok.free.pinggy.net")
-        self.assertIs(proc2, fake_pinggy)
+        self.assertEqual(url2, "https://ok.lhr.life")
+        self.assertIs(proc2, fake_lhr)
+        self.assertEqual(prov2, ["localhost.run"])
 
     def test_launch_ui_colab_links_secret_caching_and_relative_api_paths(self):
         import requests
@@ -1532,7 +1540,7 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         with patch("qwen4_agent.ui.shutil.which", return_value="/usr/bin/ssh"), \
              patch("qwen4_agent.ui.subprocess.Popen", side_effect=_fake_popen), \
              patch("qwen4_agent.ui._verify_url_reachable", return_value=True):
-            proc, url = _start_localhost_run_tunnel(7860, timeout_s=2.0)
+            proc, url = _start_localhost_run_tunnel(7860, timeout_s=2.0, settle_s=0.0)
 
         self.assertIsNotNone(proc)
         self.assertEqual(url, "https://abc999.lhr.life")
@@ -1540,7 +1548,246 @@ class TestAdvancedHarnessCapabilities(unittest.TestCase):
         self.assertIn("-F", cmds[0])
         self.assertIn("/dev/null", cmds[0])
         self.assertIn("ExitOnForwardFailure=yes", cmds[0])
+        self.assertIn("ServerAliveInterval=15", cmds[0])
+        self.assertIn("ServerAliveCountMax=3", cmds[0])
+        self.assertIn("TCPKeepAlive=yes", cmds[0])
+        self.assertIn("IPQoS=none", cmds[0])
         self.assertIn("443", cmds[1])
+
+    def test_verify_url_stable_spaced_double_check_and_disconnect_detection(self):
+        from qwen4_agent.ui import _is_hard_tunnel_failure, _is_ssh_disconnect_line, _verify_url_stable
+
+        self.assertTrue(_is_hard_tunnel_failure("HTTP 502 (text/html)"))
+        self.assertTrue(_is_hard_tunnel_failure("HTTP 200 tunnel disconnected page"))
+        self.assertTrue(_is_hard_tunnel_failure("tunnel process exited with code 255"))
+        self.assertFalse(_is_hard_tunnel_failure("ReadTimeout: timed out"))
+        self.assertTrue(_is_ssh_disconnect_line("This tunnel isn't connected"))
+        self.assertTrue(_is_ssh_disconnect_line("client_loop: send disconnect: Broken pipe"))
+
+        ok_json = MagicMock(status_code=200, headers={"Content-Type": "application/json"}, text='{"ok":true}')
+        bad_502 = MagicMock(
+            status_code=502,
+            headers={"Content-Type": "text/html"},
+            text="<html>This tunnel isn't connected</html>",
+        )
+        live_proc = MagicMock()
+        live_proc.poll.return_value = None
+
+        # Passes only when both spaced probes return 200 JSON, and sends no-cache + Connection: close
+        sleeps: list[float] = []
+        with patch("qwen4_agent.ui.requests.get", side_effect=[ok_json, ok_json]) as mget, \
+             patch("qwen4_agent.ui.time.sleep", side_effect=lambda s: sleeps.append(s)):
+            self.assertTrue(_verify_url_stable("https://good.trycloudflare.com", settle_s=0.02, proc=live_proc))
+        self.assertEqual(mget.call_count, 2)
+        for call in mget.call_args_list:
+            hdrs = call.kwargs["headers"]
+            self.assertEqual(hdrs["Cache-Control"], "no-cache")
+            self.assertEqual(hdrs["Connection"], "close")
+            self.assertEqual(hdrs["X-Pinggy-No-Screen"], "1")
+
+        # Rejects flaky tunnel that passes probe 1 then serves 502 / "This tunnel isn't connected" on probe 2
+        reasons: list[str] = []
+        with patch("qwen4_agent.ui.requests.get", side_effect=[ok_json, bad_502]) as mget2:
+            self.assertFalse(
+                _verify_url_stable("https://flaky.lhr.life", settle_s=0.01, proc=live_proc, reason_out=reasons)
+            )
+        self.assertEqual(mget2.call_count, 2)
+        self.assertIn("second check failed", reasons[0])
+        self.assertIn("502", reasons[0])
+
+        # Aborts immediately during stability wait when process dies
+        dying_proc = MagicMock(returncode=255)
+        dying_proc.poll.side_effect = [None, 255]
+        reasons2: list[str] = []
+        with patch("qwen4_agent.ui.requests.get", return_value=ok_json) as mget3:
+            self.assertFalse(
+                _verify_url_stable("https://dying.lhr.life", settle_s=0.5, proc=dying_proc, reason_out=reasons2)
+            )
+        self.assertEqual(mget3.call_count, 1)
+        self.assertIn("during stability wait", reasons2[0])
+
+        # Aborts when SSH reader signals disconnect
+        disc_ev = threading.Event()
+        disc_ev.set()
+        reasons3: list[str] = []
+        with patch("qwen4_agent.ui.requests.get", return_value=ok_json):
+            self.assertFalse(
+                _verify_url_stable(
+                    "https://disc.lhr.life",
+                    settle_s=0.0,
+                    proc=live_proc,
+                    disconnected_event=disc_ev,
+                    reason_out=reasons3,
+                )
+            )
+        self.assertIn("disconnect", reasons3[0])
+
+    def test_ssh_tunnel_cmd_keepalive_and_pinggy_cleanup_ownership(self):
+        from qwen4_agent.ui import _ssh_tunnel_cmd, _start_pinggy_tunnel, _get_active_web
+
+        cmd = _ssh_tunnel_cmd(
+            ssh_port=443,
+            remote_spec="0:127.0.0.1:7860",
+            target="free@a.pinggy.io",
+            key_path=Path("/tmp/k"),
+            batch_mode=False,
+        )
+        for tok in (
+            "-F",
+            "/dev/null",
+            "-p",
+            "443",
+            "ServerAliveInterval=15",
+            "ServerAliveCountMax=3",
+            "TCPKeepAlive=yes",
+            "IPQoS=none",
+            "ExitOnForwardFailure=yes",
+        ):
+            self.assertIn(tok, cmd)
+        self.assertNotIn("BatchMode=yes", cmd)
+
+        # Pinggy retries attempt 2, verifies twice, and passes cleanup to caller cleanup_out
+        seen_cmds: list[list[str]] = []
+        cleanup_calls: list[Any] = []
+        active = _get_active_web()
+        prev_cleanups = list(active.get("cleanup") or [])
+
+        read_counts: dict[int, int] = {}
+
+        def _fake_openpty():
+            return (101, 102)
+
+        def _fake_read(fd, n):
+            idx = len(seen_cmds)
+            count = read_counts.get(idx, 0)
+            read_counts[idx] = count + 1
+            if count > 0:
+                return b""
+            if idx == 1:
+                return b"connection closed\n"
+            return b"https://retry-ok.a.free.pinggy.link\n"
+
+        def _fake_popen(c, **kwargs):
+            seen_cmds.append(c)
+            p = MagicMock()
+            p.poll.return_value = 1 if len(seen_cmds) == 1 else None
+            p.returncode = 1 if len(seen_cmds) == 1 else None
+            return p
+
+        with patch("qwen4_agent.ui.shutil.which", return_value="/usr/bin/ssh"), \
+             patch("qwen4_agent.ui.subprocess.run"), \
+             patch("pty.openpty", side_effect=_fake_openpty), \
+             patch("qwen4_agent.ui.select.select", side_effect=lambda r, w, x, t: (r, [], [])), \
+             patch("qwen4_agent.ui.os.read", side_effect=_fake_read), \
+             patch("qwen4_agent.ui.os.close"), \
+             patch("qwen4_agent.ui.subprocess.Popen", side_effect=_fake_popen), \
+             patch("qwen4_agent.ui._verify_url_stable", return_value=True) as mstable:
+            proc, url = _start_pinggy_tunnel(7860, timeout_s=1.0, attempts=2, settle_s=0.0, cleanup_out=cleanup_calls)
+
+        self.assertIsNotNone(proc)
+        self.assertEqual(url, "https://retry-ok.a.free.pinggy.link")
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertIn("ServerAliveInterval=15", seen_cmds[1])
+        mstable.assert_called_once()
+        self.assertEqual(len(cleanup_calls), 1)
+        self.assertEqual(active.get("cleanup"), prev_cleanups)
+        # Invoke cleanup twice to ensure idempotency
+        cleanup_calls[0]()
+        cleanup_calls[0]()
+
+    def test_tunnel_supervisor_auto_restarts_dead_and_502_and_stops_cleanly(self):
+        from qwen4_agent.ui import _TunnelSupervisor, _get_active_web
+
+        active = _get_active_web()
+        old_proc = MagicMock(returncode=None)
+        old_proc.poll.return_value = None
+        new_proc = MagicMock(returncode=None)
+        new_proc.poll.return_value = None
+        old_cleaned: list[bool] = []
+        restarted_events: list[tuple[str | None, str | None]] = []
+
+        sup = _TunnelSupervisor(
+            port=7860,
+            proc=old_proc,
+            public_url="https://old.lhr.life",
+            provider="localhost.run",
+            cleanups=[lambda: old_cleaned.append(True)],
+            check_interval_s=60.0,
+            fail_threshold=2,
+            on_restart=lambda u, p: restarted_events.append((u, p)),
+        )
+
+        # Single soft timeout does NOT restart (fail_threshold=2)
+        def _soft_fail(*args, **kwargs):
+            kwargs["reason_out"].append("ReadTimeout: temporary glitch")
+            return False
+
+        with patch("qwen4_agent.ui._verify_url_reachable", side_effect=_soft_fail), \
+             patch("qwen4_agent.ui._start_public_tunnel") as mstart:
+            self.assertTrue(sup.check_once())
+        mstart.assert_not_called()
+        self.assertEqual(sup.consecutive_failures, 1)
+
+        # Hard 502 triggers immediate restart, cleans up old proc + cleanups, updates _ACTIVE_WEB
+        def _hard_502(*args, **kwargs):
+            kwargs["reason_out"].append("HTTP 502 tunnel disconnected (text/html)")
+            return False
+
+        def _fake_start_tunnel(port, *, provider_out=None, cleanup_out=None):
+            if provider_out is not None:
+                provider_out.append("cloudflared")
+            return new_proc, "https://fresh.trycloudflare.com"
+
+        with patch("qwen4_agent.ui._verify_url_reachable", side_effect=_hard_502), \
+             patch("qwen4_agent.ui._start_public_tunnel", side_effect=_fake_start_tunnel):
+            self.assertFalse(sup.check_once())
+
+        old_proc.terminate.assert_called_once()
+        self.assertEqual(old_cleaned, [True])
+        self.assertEqual(sup.restart_count, 1)
+        self.assertEqual(sup.public_url, "https://fresh.trycloudflare.com")
+        self.assertEqual(sup.provider, "cloudflared")
+        self.assertIs(active["tunnel"], new_proc)
+        self.assertEqual(active["public_url"], "https://fresh.trycloudflare.com")
+        self.assertEqual(active["tunnel_provider"], "cloudflared")
+        self.assertEqual(restarted_events, [("https://fresh.trycloudflare.com", "cloudflared")])
+
+        # Dead process triggers immediate restart
+        new_proc.poll.return_value = 255
+        new_proc.returncode = 255
+        proc3 = MagicMock(returncode=None)
+        proc3.poll.return_value = None
+
+        def _fake_start_tunnel_2(port, *, provider_out=None, cleanup_out=None):
+            if provider_out is not None:
+                provider_out.append("pinggy")
+            return proc3, "https://backup.a.free.pinggy.link"
+
+        with patch("qwen4_agent.ui._start_public_tunnel", side_effect=_fake_start_tunnel_2):
+            self.assertFalse(sup.check_once())
+        self.assertEqual(sup.restart_count, 2)
+        self.assertEqual(sup.public_url, "https://backup.a.free.pinggy.link")
+        self.assertEqual(sup.provider, "pinggy")
+
+        # Race safety: stopping while restart is in flight terminates new tunnel without installing it
+        race_proc = MagicMock(returncode=None)
+        race_proc.poll.return_value = None
+        race_cleaned: list[bool] = []
+
+        def _slow_restart_stopped(port, *, provider_out=None, cleanup_out=None):
+            sup._stop_event.set()
+            if provider_out is not None:
+                provider_out.append("cloudflared")
+            if cleanup_out is not None:
+                cleanup_out.append(lambda: race_cleaned.append(True))
+            return race_proc, "https://discard.trycloudflare.com"
+
+        with patch("qwen4_agent.ui._start_public_tunnel", side_effect=_slow_restart_stopped):
+            self.assertFalse(sup._restart("forced test"))
+        race_proc.terminate.assert_called_once()
+        self.assertEqual(race_cleaned, [True])
+        self.assertNotEqual(active["public_url"], "https://discard.trycloudflare.com")
+        sup.stop()
 
     def test_launch_ui_colab_iframe_fallback_port_bind_and_proxy_norm(self):
         import socket
